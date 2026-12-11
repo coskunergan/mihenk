@@ -2,29 +2,31 @@
 
 *Mihenk* (Turkish: touchstone, the stone used to test whether gold is real).
 
-A multi-agent harness for [OpenCode](https://opencode.ai) that tests the code a **local** LLM says is "done". Independent testers, two architects, breakers and a judge check it before it is accepted. The first target is embedded C: power-fail-safe storage on NOR flash.
+A harness for [OpenCode](https://opencode.ai) that tests the code a **local** LLM says is "done". The first target is embedded C: power-fail-safe storage on NOR flash.
 
-> **Status: work in progress.** The role files in `agents/` are the second iteration (GVS v2). The changes planned for Mihenk ([docs/PLAN.tr.md](docs/PLAN.tr.md), Turkish) are not applied yet, and Mihenk itself has not been measured.
+> **Status: work in progress.** The role files are written; the driver script is not yet. Mihenk has not been measured. Plan: [docs/PLAN.tr.md](docs/PLAN.tr.md) (Turkish), section 9.
 
 ## How it works
 
+The loop is run by a script, not by an LLM manager. The script calls each role with `opencode run --agent <role>`, runs the tests itself, and decides from test results. It commits a change only if more tests pass, and reverts it if fewer pass. The roles do work; they do not make decisions.
+
 | Role | File | Job |
 |---|---|---|
-| Manager | `agents/mihenk.md` | Runs the loop. It writes no code. |
-| Tester | `agents/mihenk-tester.md` | Writes an independent test from the specification alone, before any code exists. |
-| Architect ×2 | `agents/mihenk-architect.md` | Two architects write independent drafts without seeing each other. A third compares them and merges. |
-| Worker | `agents/mihenk-worker.md` | Implements the design and fixes failing tests. |
-| Breaker | `agents/mihenk-breaker.md` | Attacks the code in two stages: specification compliance first, then a free attack. |
-| Judge | `agents/mihenk-judge.md` | Decides DONE or CONTINUE. Nobody else can declare the task finished. |
+| Tester | `agents/mihenk-tester.md` | Writes a test from the specification alone: a reference model, long random sequences, limits and fault injection. |
+| Solver ×2 | `agents/mihenk-solver.md` | Two solvers write complete solutions independently. The script runs both against the tests and against each other; disagreements are bugs. |
+| Worker | `agents/mihenk-worker.md` | Fixes one bug until a given command passes, then stops. |
+| Breaker | `agents/mihenk-breaker.md` | Read-only on the source. Writes tests that prove a violation, reports early. |
+| Architect | `agents/mihenk-architect.md` | Called only when a bug resists two fixes. Decides how the design must change. |
 
-Every agent starts with an empty context. Agents communicate only through files in `.mihenk/`: the verbatim task, a rule contract, the drafts, the design, notes tagged `[EVIDENCE]` or `[ASSUMPTION]`, and a bug list.
+Every role starts with an empty context. Roles share files in `.mihenk/`: the verbatim task, solution notes, handoff notes and design changes.
 
 ## Install (OpenCode 2.x)
 
 ```bash
 cp agents/*.md ~/.config/opencode/agents/
-opencode run --agent mihenk "Do the task in GOREV.md completely. Verification command: make test"
 ```
+
+The driver script is still to come.
 
 ## Benchmark
 
@@ -37,7 +39,7 @@ Results so far. One run each, Qwen4-35B-A3B at 4 bit, local, single prompt, isol
 | Single agent, effort low | 31 / 38 | 11 min |
 | Single agent, effort default | 34 / 38 | 62 min |
 | GVS v1 (paper-style scaffold) | 28 / 38 | 89 min |
-| GVS v2 (these agents), effort low | 20 / 38 (stopped) | 306 min |
+| GVS v2 (previous agents), effort low | 20 / 38 (stopped) | 306 min |
 
 So far the multi-agent runs score **below** the single agent. Mihenk's planned changes are a response to that (see the plan).
 
