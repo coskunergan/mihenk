@@ -56,6 +56,8 @@ Karşılaştırma: tek ajan LOW **31** (11 dk, 63K), tek ajan high **34** (62 dk
 
 ## 4. Mihenk değişiklikleri (v2'ye göre)
 
+> 9. bölüm (betikle yönetilen akış) 4.2 ve 4.6'nın yerini alıyor.
+
 ### 4.1 Testçi
 - Şartnamedeki **her kural sınır değerinde** test edilmeli: tam kapasite, en büyük boyut, uzun süreli kullanım, her yazma adımında kesinti.
 - Bu talimat genel kalır. Gizli testten veya bu koşunun hatalarından ipucu taşımaz.
@@ -118,7 +120,11 @@ Makalede plan en fazla 4.000, notlar 8.000 karakter. Döngü: kısa plan, hemen 
 
 ## 7. gvs2low son sonucu
 
-(Koşu bitince doldurulacak.)
+Koşu 2026-12-12 00:50'de, 306. dakikada durduruldu; çalışma Mihenk'e taşındı. **Son puan 20/38.** Temel testler geçiyor. Toplam yaklaşık 1,85M düşünme ve 0,36M çıktı tokeni harcandı.
+
+Kırıcılar ve işçiler gerçek hatalar buldu: B1 (çöp toplama tıkanması), B2 (0xFF dolgusu), B3 (parçalanmış flash'ta tıkanma, kesintisiz de oluyor), ayrıca 160 satırlık silme tablosunun taşması (tasarım varsayımı çöktü, silinen veri geri gelebiliyor). B1 ve B2 düzeltildi, ama gizli puan 147. dakikadan sonra hiç değişmedi. B3 ve tablo taşması açık kaldı.
+
+Ders: Hatalar bulundu ama hızlı düzeltme döngüsüne dönüşmedi. İşçiler deneme kopyalarında uzun araştırmalara girdi, bulgular "kapsam dışı" sayılıp etrafından dolaşıldı, tasarım varsayımı çöktüğünde iş mimara gitmedi. Bölüm 4'teki değişikliklerin gerekçesi bunlar.
 
 ---
 
@@ -141,6 +147,9 @@ Makalede plan en fazla 4.000, notlar 8.000 karakter. Döngü: kısa plan, hemen 
 | obra/superpowers | https://github.com/obra/superpowers | İki aşamalı inceleme (önce şartname, sonra serbest saldırı). Mihenk'e kurulmadı, yalnızca fikir alındı. |
 | OpenCode | https://opencode.ai | Ajanların çalıştığı ortam |
 | llama-swap | https://github.com/mostlygeek/llama-swap | Yerel modeller arasında geçiş |
+| Claude Code en iyi uygulamalar | https://code.claude.com/docs/en/best-practices | Geçti/kaldı kontrolü, kural hook'a, iki başarısız düzeltmeden sonra temizle |
+| Claude Code alt ajanlar | https://code.claude.com/docs/en/sub-agents | Salt okunur inceleme izin listesiyle, ayrı bağlam |
+| Claude Code hooks | https://code.claude.com/docs/en/hooks-guide | Kurallara uyumu koda taşımak (Stop hook ile bitirmeyi engelleme) |
 
 Bağlantılar 2026-12-12'de geçerliydi.
 
@@ -152,3 +161,93 @@ Bağlantılar 2026-12-12'de geçerliydi.
 
 - İngilizce: *Mihenk — a touchstone harness for local LLMs: independent testers, twin architects, breakers and a judge keep the model honest on embedded C.*
 - Türkçe: *Mihenk — yerel dil modelleri için mihenk taşı: bağımsız testçi, iki mimar, kırıcılar ve hakem, modelin "bitti" dediği gömülü C kodunu sınar.*
+
+---
+
+## 9. Yeni akış: betikle yönetilen Mihenk (2026-12-12)
+
+Bu bölüm, 4. bölümdeki bazı maddelerin yerini alır. Değişen maddeler: 4.2 (iki mimar yerine iki bağımsız çözüm) ve 4.6 (yönetici artık bir dil modeli değil, betik). 4. bölümün geri kalanı geçerli.
+
+### 9.1 Temel fikir
+
+- **Zamanı düşünmeye değil, çalışan koda ve onu sınamaya harca.**
+  - v2: ilk kod 125. dakikada. Puan getiren, kırıcıların bulduğu somut hatalardı.
+  - Tek ajan LOW: 11 dakikada 31 puan.
+- **Kurallara uyumu talimat değil, yazılım sağlar.** Claude Code belgelerinden:
+  - Çiğnenmemesi gereken kural hook'a (koda) taşınır.
+  - Büyük harfli vurgu ya kaybolur ya aşırı uygulanır. v2'de "işi BÜTÜN yap" kuralı düzeltmenin kaydedilmemesine yol açtı.
+
+### 9.2 Yönetici bir betik
+
+| İş | v2 | Mihenk |
+|---|---|---|
+| Döngüyü yönetmek | Yönetici ajan (dil modeli) | Betik |
+| Testleri çalıştırmak | Ajanlar, istediklerinde | Betik, her adımdan sonra |
+| Kaydet / geri al | Talimat | Betik: geçen test sayısı arttıysa `git commit`, azaldıysa `git checkout` |
+| Hata kaydı | Yönetici kendi yorumuyla yazıyordu | Test çıktısı ve en kısa yeniden üretme dizisi aynen yazılır |
+| Rol çağırma | Alt ajan aracı | `opencode run --agent mihenk-<rol> "<iş + bitiş ölçütü>"` |
+
+Roller yalnızca iş yapar: test, kod, inceleme. Karar vermezler. Bu düzen GVS5H makalesindekiyle aynı: karar adımları ve test çalıştırma model çağırmıyor.
+
+### 9.3 Akış (yeni kod kipi)
+
+1. **Testçi** (LOW, ~15-20 dk): Şartnameden test yazar. Testin içinde şunlar olmalı:
+   - Bir **RAM referans modeli**: anahtar-değer tablosunun basit, doğru sürümü
+   - Binlerce rastgele işlem
+   - Her yazma ve silmede elektrik kesintisi
+   - Tamamen dolu depo ve uzun kullanım
+   Talimat genel kalır, gizli testten ipucu taşımaz.
+2. **İki bağımsız çözüm** (LOW, her biri ~11 dk): İki ajan birbirini görmeden kod yazar. Taslak yerine kod; çünkü kod çalıştırılıp karşılaştırılabilir. "İki bağımsız mimar halüsinasyonu yakalar" fikrinin daha güçlü biçimi.
+3. **Fark testi** (işlemcide, dil modeli yok): İki çözüm ve RAM modeli aynı rastgele işlemlerle yarışır. Farklı sonuç çıktığı an bir hata bulunur. Betik diziyi en kısa hale indirir (shrinking). Boştaki işlemci çekirdekleri burada çalışır.
+4. **İyi olan seçilir.** Ölçüt: geçen test sayısı.
+5. **Düzeltme döngüsü:**
+   - Her işe **tek hata** ve çalıştırılabilir bir bitiş ölçütü.
+   - İşçi LOW çalışır.
+   - Ölçüt sağlanınca betik kaydeder. Geçen test sayısı düşerse değişiklik geri alınır.
+   - Aynı hata **iki turda** düzelmezse: bağlam temizlenir, daha iyi bir iş tanımıyla yeni işçi başlar (Claude Code'un "iki başarısız düzeltmeden sonra temizle" kuralı). Yine olmazsa yalnızca o soru için mimar çağrılır. Mimar daha yüksek effort ve sınırlı bütçeyle çalışır. Flash-Next denetçisinin doğal yeri burası olabilir.
+6. **Kırıcı:**
+   - Kendi testini yazar, salt okunur çalışır (izin listesiyle).
+   - Erken rapor verir.
+   - Bulduğu her ihlali yazar, kapsam dışı olsa bile.
+7. **Bitiş:** Bütün testler geçer, son kırıcı bir şey bulamaz ve süre sınırına ulaşılmamıştır. Karar betiğindir.
+
+### 9.4 Üç kip
+
+| Kip | Ne zaman | Farkı |
+|---|---|---|
+| `yeni` | Sıfırdan modül | 9.3'teki akış: iki bağımsız çözüm, fark testi |
+| `ozellik` | Var olan projeye özellik veya yeniden düzenleme | **Eski sürüm referans model olur.** Değişmemesi gereken davranış eskiyle karşılaştırılır. Ajanlara proje haritası verilir (kitap değil harita). |
+| `hata` | Hata ayıklama | Önce hatayı yeniden üreten başarısız test, sonra düzeltme, geri gidiş kuralı. Hata yalnızca kartta oluşuyorsa Mihenk sınırlı kalır: bilgisayarda üretilebilir bir parçaya indirmeye yardım eder. Renode gibi simülatörler denenmedi. |
+
+**Planlama** için bu akışın yalnızca bir kısmı geçerli: iki bağımsız plan yazılır, farkları tartışılır. İstenirse "şartnameyi yazabilecek kadar anlayana dek soru sor, sonra SPEC.md'ye yaz" yöntemi kullanılır.
+
+### 9.5 Ne kadar genel?
+
+- **Genel:** önce kod, geri gidiş yasak, pahalı düşünme yalnızca gereken yere.
+- **Saf mantık kodunda çok güçlü:** iki bağımsız çözüm ve fark testi. Örnekler: protokol, ayrıştırıcı, durum makinesi, depolama, halka tampon, CRC, kontrol algoritması.
+- **Donanıma bağlı işte zayıf:** kesme zamanlaması, DMA, yarış durumları, çevre birimi ayarı.
+- **Ortak kör nokta riski:** İki çözüm aynı modelden çıkar. İkisi de aynı yanlışı yapıyorsa fark testi göremez. Bu yüzden RAM modeli ve şartnameye dayalı testçi şart.
+
+### 9.6 Beklenti (ölçülmedi)
+
+| Zaman | Durum |
+|---|---|
+| ~25 dk | İki çözüm hazır, iyisi seçilir: 31 civarı |
+| ~1 saat | İlk fark testi hataları düzelir |
+| 2-3 saat | Hedef 34'ün üstü (tek ajanın en iyisi) |
+
+İlk koşuda süre sınırı 4 saat, saat başı kontrol. 2 saatte 30'un altındaysa durdurulup incelenir.
+
+### 9.7 Ölçüm görevleri
+
+1. `benchmark/kvstore`: NOR flash anahtar-değer deposu (kip `yeni`).
+2. **İkinci görev (hazırlanacak):** İçinde hata olan bir FreeRTOS sürücüsü (kip `hata`). Örneğin UART halka tamponu ya da sürücü durum makinesi, kesme taklidi bilgisayarda. Gömülü yazılımdaki günlük işe daha yakın.
+
+### 9.8 Yapılacaklar sırası
+
+1. Rol dosyalarını sadeleştir: büyük harfli vurguları kaldır, kararları rollerden çıkar.
+2. Betik: rol çağırma, test çalıştırma, kaydet/geri al, hata kaydı, süre ve adım sınırları.
+3. Fark testi altyapısı: rastgele işlem üreteci, kesinti, en kısa diziye indirme. Göreve özgü kısım RAM modeli.
+4. Radiance'ta istek başına düşünme sınırı var mı, doğrula.
+5. `kvstore` ile ilk koşu (sormadan başlatılmaz).
+6. İkinci görevi hazırla.

@@ -37,7 +37,7 @@ Results so far. One run each, Qwen4-35B-A3B at 4 bit, local, single prompt, isol
 | Single agent, effort low | 31 / 38 | 11 min |
 | Single agent, effort default | 34 / 38 | 62 min |
 | GVS v1 (paper-style scaffold) | 28 / 38 | 89 min |
-| GVS v2 (these agents), effort low | 20 / 38 (run still in progress) | 250+ min |
+| GVS v2 (these agents), effort low | 20 / 38 (stopped) | 306 min |
 
 So far the multi-agent runs score **below** the single agent. Mihenk's planned changes are a response to that (see the plan).
 
