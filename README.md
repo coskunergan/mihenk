@@ -4,7 +4,7 @@
 
 A harness for [OpenCode](https://opencode.ai) that tests the code a **local** LLM says is "done". The first target is embedded C: power-fail-safe storage on NOR flash.
 
-> **Status: work in progress.** The role files are written; the driver script is not yet. Mihenk has not been measured. Plan: [docs/PLAN.tr.md](docs/PLAN.tr.md) (Turkish), section 9.
+> **Status: work in progress.** Roles and a first driver script are written; Mihenk has not been measured yet. Plan: [docs/PLAN.tr.md](docs/PLAN.tr.md) (Turkish), section 9.
 
 ## How it works
 
@@ -20,13 +20,29 @@ The loop is run by a script, not by an LLM manager. The script calls each role w
 
 Every role starts with an empty context. Roles share files in `.mihenk/`: the verbatim task, solution notes, handoff notes and design changes.
 
-## Install (OpenCode 2.x)
+## Usage
+
+Needs OpenCode 2.x, Python 3 (standard library only) and git; `--sandbox` also needs bubblewrap. The script copies `agents/` into a private OpenCode home for each run, so your own configuration is not touched.
 
 ```bash
-cp agents/*.md ~/.config/opencode/agents/
+python3 mihenk.py run benchmark/kvstore --minutes 240 --sandbox
 ```
 
-The driver script is still to come.
+The project directory holds the task, the interface files and a `mihenk.json`:
+
+```json
+{
+  "task": "GOREV.md",
+  "editable": ["kv.c"],
+  "basic_test": "make test",
+  "test_template": "cc -std=c11 -Wall -Wextra -O2 kv.c flash_sim.c {file} -o {bin} && ./{bin}",
+  "model": "masaustu/qwen4#low"
+}
+```
+
+Each run writes to `~/mihenk-runs/<time>/`: `log.txt`, `events.jsonl`, every role's output in `reports/`, the final code in `work/` (a git repository with one commit per accepted fix) and the two solutions in `sol_a/` and `sol_b/`. With `--score-cmd` an external scorer, for example a hidden test, runs outside the sandbox after every accepted change.
+
+With `--sandbox`, each role sees only its own working directory. The two solvers cannot see each other.
 
 ## Benchmark
 
