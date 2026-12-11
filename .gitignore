@@ -1,0 +1,4 @@
+.mihenk/
+*.o
+test_basic
+test_gvs
