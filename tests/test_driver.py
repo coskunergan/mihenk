@@ -164,7 +164,7 @@ class SolverChoiceTests(unittest.TestCase):
             def clean():
                 order.append("clean")
                 r.disputed.add("tester:R18")   # the referee judged R18 wrong
-            r.check_shared_failures = clean
+            r.vote = clean
             r.diff_solutions = lambda: None
             r.distinguish = lambda kept: None
             r.evaluate_solvers(["a", "b"])
@@ -261,69 +261,104 @@ class LoopTests(unittest.TestCase):
             self.assertEqual(r.worker_calls, 3)
 
 
-class CrossCheckTests(unittest.TestCase):
-    """The tester's test against an independent model: a shared misreading must not pass unnoticed."""
+class VoteTests(unittest.TestCase):
+    """The independent implementations vote on the tester's test; suspicious checks are settled one scenario
+    at a time (a shared misreading must not pass unnoticed, a single implementation's bug must not cost time)."""
+    TEST = "if grep -q BUG$R sol.sh; then echo 'FAILED: R16 x'; echo 'PASSED 9/10'; exit 1; fi; echo 'PASSED 10/10'\n"
 
-    def setup_models(self, r, test_body, own_ok=True):
-        (r.work / "test_mihenk.sh").write_text(test_body)
-        (r.dir / "private").mkdir(exist_ok=True)
-        (r.dir / "private" / "model_mihenk.sh").write_text("MODEL=own\n")
-        (r.dir / "private" / "model2_mihenk.sh").write_text("MODEL=independent\n")
+    def setup(self, r, model2, sol_a, sol_b, test=None):
+        (r.work / "test_mihenk.sh").write_text((test or self.TEST).replace("$R", "16"))
         mihenk.git(r.work, "add", "-A")
         mihenk.git(r.work, "commit", "-qm", "tester")
+        (r.dir / "private").mkdir(exist_ok=True)
+        (r.dir / "private" / "model_mihenk.sh").write_text("ok\n")
+        (r.dir / "private" / "model2_mihenk.sh").write_text(model2 + "\n")
+        for n, body in (("a", sol_a), ("b", sol_b)):
+            d = r.dir / f"sol_{n}"
+            shutil.copytree(r.work, d)
+            (d / "sol.sh").write_text(body + "\n")
 
-    # the test reads which model it runs against from the first file on its command line
-    TEST = ("case \"$0\" in *) ;; esac\n"
-            "if grep -q independent model2_mihenk.sh 2>/dev/null; then echo 'FAILED: R16 x'; echo 'PASSED 9/10'; exit 1; fi\n"
-            "echo 'PASSED 10/10'\n")
+    def stub_settle(self, r, result):
+        calls = []
+        r.settle = lambda key, text, own, other: calls.append(key) or (result, "report")
+        return calls
 
-    def referees(self, r, verdicts):
-        outs = iter(verdicts)
-        r.call = Fake(r, {})
-        r.call.actions["referee_out"] = None
-
-        def call(role, workdir, message, title, level=None, slot=0):
-            r.call.calls.append(role)
-            return next(outs) if role == "referee" else ""
-        r.call = call
-        r.call.calls = []
-        return r.call
-
-    def test_both_referees_say_right_keeps_the_check(self):
+    def test_majority_failing_is_settled_and_kept_if_right(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp)
-            self.setup_models(r, self.TEST)
-            calls = self.referees(r, ["TEST_RIGHT", "TEST_RIGHT"])
-            r.cross_check()
+            self.setup(r, "BUG16", "BUG16", "ok")
+            calls = self.stub_settle(r, "right")
+            r.vote()
+            self.assertEqual(calls, ["tester:R16"])
             self.assertNotIn("tester:R16", r.disputed)
-            self.assertEqual(calls.calls.count("referee"), 2)
 
-    def test_split_referees_exclude_the_check(self):
+    def test_one_failing_implementation_costs_no_settling(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp)
-            self.setup_models(r, self.TEST)
-            self.referees(r, ["TEST_RIGHT", "TEST_WRONG"])
-            r.cross_check()
-            self.assertIn("tester:R16", r.disputed)
+            self.setup(r, "ok", "BUG16", "ok")
+            calls = self.stub_settle(r, "wrong")
+            r.vote()
+            self.assertEqual(calls, [])
 
-    def test_both_wrong_sends_the_check_back_to_the_tester(self):
+    def test_wrong_goes_to_the_tester_and_undecided_is_excluded(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp)
-            self.setup_models(r, self.TEST)
-            self.referees(r, ["TEST_WRONG", "TEST_WRONG"])
+            self.setup(r, "BUG16", "BUG16", "BUG16")
+            self.stub_settle(r, "wrong")
             fixed = []
             r.tester_fix = lambda key, text, file, report: fixed.append(key) or True
-            r.cross_check()
+            r.vote()
             self.assertEqual(fixed, ["tester:R16"])
             self.assertNotIn("tester:R16", r.disputed)
-
-    def test_no_difference_no_referee(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp)
-            self.setup_models(r, "echo 'PASSED 10/10'\n")
-            calls = self.referees(r, [])
-            r.cross_check()
-            self.assertEqual(calls.calls, [])
+            self.setup(r, "BUG16", "BUG16", "BUG16")
+            self.stub_settle(r, "undecided")
+            r.vote()
+            self.assertIn("tester:R16", r.disputed)
+
+    def test_limit_leaves_unsettled_rules_in_the_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            test = "for i in 1 2 3; do grep -q BUG sol.sh && echo \"FAILED: R$i x\"; done; echo 'PASSED 7/10'\n"
+            self.setup(r, "BUG", "BUG", "BUG", test=test)
+            calls = self.stub_settle(r, "undecided")
+            r.vote(limit=1)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(r.disputed), 1, "only the settled rule may be excluded")
+
+    def test_settle_asks_one_concrete_question(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            a, b = r.dir / "A", r.dir / "B"
+            for d, body in ((a, "echo one"), (b, "echo two")):
+                shutil.copytree(r.work, d)
+                (d / "sol.sh").write_text(body + "\n")
+            for word, expected in (("A", "right"), ("B", "wrong"), ("OPEN", "wrong")):
+                def call(role, workdir, message, title, level=None, slot=0, word=word):
+                    if role == "distinguisher":
+                        (Path(workdir) / "probe_mihenk.sh").write_text("sh sol.sh\n")
+                    return word
+                r.call = call
+                self.assertEqual(r.settle("tester:R1", "FAILED: R1", a, b)[0], expected)
+
+    def test_failed_tester_fix_restores_test_and_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "test_mihenk.sh").write_text("echo 'PASSED 1/1'\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "tester")
+            (r.dir / "private").mkdir()
+            (r.dir / "private" / "model_mihenk.sh").write_text("good model\n")
+
+            def bad_fix(w, msg):
+                (w / "test_mihenk.sh").write_text("echo 'FAILED: R1 x'; exit 1\n")
+                (w / "model_mihenk.sh").write_text("broken model\n")
+            r.call = Fake(r, {"tester": bad_fix})
+            self.assertFalse(r.tester_fix("tester:R1", "x", "test_mihenk.sh", "evidence"))
+            self.assertEqual((r.work / "test_mihenk.sh").read_text(), "echo 'PASSED 1/1'\n")
+            self.assertEqual((r.dir / "private" / "model_mihenk.sh").read_text(), "good model\n")
+            self.assertFalse((r.work / "model_mihenk.sh").exists(), "the model stays hidden")
 
 
 class ReviewFixTests(unittest.TestCase):
@@ -406,19 +441,6 @@ class ReviewFixTests(unittest.TestCase):
             self.assertNotEqual(seen[0][0], seen[1][0])
             self.assertFalse(any(has for _, has in seen), "a referee must not see the solution")
             self.assertFalse(any(d.exists() for d, _ in seen))
-
-    def test_cross_check_limit_keeps_unjudged_rules_in_the_gate(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            r = make_run(tmp)
-            (r.work / "test_mihenk.sh").write_text(
-                "if grep -q independent model2_mihenk.sh 2>/dev/null; then "
-                "for i in 1 2 3; do echo \"FAILED: R$i x\"; done; echo 'PASSED 7/10'; exit 1; fi\n")
-            (r.dir / "private").mkdir()
-            (r.dir / "private" / "model2_mihenk.sh").write_text("independent\n")
-            self.commit(r)
-            r.call = lambda role, *a, **k: "TEST_RIGHT"
-            r.cross_check(limit=1)
-            self.assertEqual(r.disputed, set())
 
     def test_model_command_must_name_the_source(self):
         with tempfile.TemporaryDirectory() as tmp:

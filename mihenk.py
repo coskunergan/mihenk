@@ -763,11 +763,11 @@ class Run:
         for d in dirs.values():
             self.copy_tests_to(d)
         if len(names) == 2:
-            # clean the test before it decides anything: checks both solutions fail go to the referee first
             self.diff_solutions()
-            self.check_shared_failures()
-            for d in dirs.values():
-                self.copy_tests_to(d)
+        # clean the test before it decides anything: checks most implementations fail are settled first
+        self.vote()
+        for d in dirs.values():
+            self.copy_tests_to(d)
         results = []
         for name, d in dirs.items():
             key, p, t_ = self.rank(d)
@@ -831,16 +831,6 @@ class Run:
                  f"{pm[-1] if pm else 'no PASSED line'}{'' if ok else ' -> NOT PROVEN'}")
         return ok, out
 
-    def recheck_model(self):
-        """After the test changed: bring the hidden model back for one proof run, then hide it again."""
-        hidden = self.dir / "private" / self.cfg["model_file"]
-        if not hidden.exists():
-            return True   # no model in this profile (existing code)
-        shutil.copy(hidden, self.work / self.cfg["model_file"])
-        ok, _ = self.model_check()
-        (self.work / self.cfg["model_file"]).unlink(missing_ok=True)
-        return ok
-
     # ---------- independent model ----------
     def prepare_modeler(self):
         d = self.dir / "modeler"
@@ -890,57 +880,70 @@ class Run:
         self.hash_files(h, self.project)
         return h.hexdigest()[:16]
 
-    def cross_check(self, limit=8):
-        """The tester's test against the modeler's independent model. A check that the tester's own model
-        passes but the independent model fails is a place where the two read the specification differently;
-        two referees decide which reading is right."""
+    def impl_dir(self, label, src):
+        """A full project copy that holds one implementation in place of the editable source, with the
+        current tests."""
+        d = self.dir / "vote" / re.sub(r"\W+", "_", label)
+        shutil.rmtree(d, ignore_errors=True)
+        shutil.copytree(self.work, d, ignore=shutil.ignore_patterns(".git"))
+        if src.is_dir():
+            for f in self.cfg["editable"]:
+                shutil.copy(src / f, d / f)
+        else:
+            shutil.copy(src, d / self.cfg["editable"][0])
+        return d
+
+    def vote(self, limit=6):
+        """The independent implementations (the modeler's model and the solutions) check the tester's test.
+        A check that most of them fail while the tester's model passes it may be the tester's misreading;
+        a check only one of them fails is that implementation's bug. Suspicious checks are settled one
+        concrete scenario at a time."""
+        tf = self.cfg["tester_file"]
+        model = self.dir / "private" / self.cfg["model_file"]
+        if not ((self.work / tf).exists() and model.exists()):
+            self.log("vote skipped: no test or no tester's model")
+            return
+        impls = []
         m2 = self.dir / "private" / self.cfg["model2_file"]
-        tf = self.work / self.cfg["tester_file"]
-        if not (m2.exists() and tf.exists()):
-            self.log("cross-check skipped: no independent model or no test")
+        if m2.exists():
+            impls.append(("model2", m2))
+        for n in ("a", "b"):
+            d = self.dir / f"sol_{n}"
+            if d.exists() and all((d / f).exists() for f in self.cfg["editable"]):
+                impls.append((f"solver {n}", d))
+        if not impls:
             return
-        name = self.cfg["model2_file"]
-        shutil.copy(m2, self.work / name)
-        cmd = self.model_cmd(name)
-        try:
-            r = subprocess.run(cmd, shell=True, cwd=self.work, capture_output=True, text=True,
-                               timeout=self.cfg["test_timeout"])
-            out = r.stdout + r.stderr
-        except subprocess.TimeoutExpired:
-            out = "timeout"
-        (self.work / name).unlink(missing_ok=True)
-        if not PASSED.search(out) and not FAILED.search(out):
-            self.log("cross-check: the test does not build or run with the independent model; skipped")
-            return
-        fails, seen = [], set()
-        for rule, rest in FAILED.findall(out):
-            k = f"tester:{rule}"
-            if k not in seen:
-                seen.add(k)
-                fails.append((k, f"$ {cmd}\nFAILED: {rule}{rest}"))
-        self.log(f"cross-check: {len(fails)} rule(s) fail on the independent model", keys=[k for k, _ in fails])
-        note = ("This check passes on the tester's own model but FAILS on a second model of the specification "
-                "written independently. The two models read the specification differently here; decide which "
-                "reading the specification requires.")
-        judged = 0
-        for key, text in fails[:limit]:
+        test = [("tester", self.test_cmd(tf))]
+        failing = {}
+        for label, src in impls:
+            d = self.impl_dir(label, src)
+            for k, t in self.score(d, test)[2]:
+                if k.startswith("tester:"):
+                    failing.setdefault(k, []).append((label, d, t))
+        need = 1 if len(impls) == 1 else 2
+        suspicious = [k for k, v in failing.items() if len(v) >= need]
+        self.log(f"vote of {len(impls)} implementations: {len(suspicious)} suspicious rule(s)",
+                 failing={k: [x[0] for x in v] for k, v in failing.items()})
+        own = self.impl_dir("tester model", model)
+        settled = 0
+        for key in suspicious[:limit]:
             if self.minutes_left() < 30:
                 break
-            judged += 1
+            settled += 1
+            label, d, text = failing[key][0]
             self.validated.add(key)
-            result, report = self.judge(key, text, self.cfg["tester_file"], note)
+            result, report = self.settle(key, text, own, d)
+            self.log(f"{key}: settled against {label}: test {result}")
             if result == "right":
                 continue
-            if result == "wrong" and self.tester_fix(key, text, self.cfg["tester_file"], report):
+            if result == "wrong" and self.tester_fix(key, text, tf, report):
+                own = self.impl_dir("tester model", model)   # the fix may have changed the model
                 continue
             self.disputed.add(key)
-            self.log(f"{key}: excluded from the gate after the cross-check ({result})")
-        if judged < len(fails):
-            # not judged here: they stay in the gate (the test passed on its own model); a check both solutions
-            # fail still goes to the referees later. Excluding them unjudged would let one weak independent model
-            # switch off many right checks.
-            self.log(f"cross-check: {len(fails) - judged} rule(s) not judged; they stay in the gate",
-                     keys=[k for k, _ in fails[judged:]])
+            self.log(f"{key}: excluded from the gate ({result})")
+        if settled < len(suspicious):
+            self.log(f"vote: {len(suspicious) - settled} suspicious rule(s) not settled; they stay in the gate",
+                     keys=suspicious[settled:])
 
     def hide_model(self):
         """The model leaves the project, so that no solver can copy it."""
@@ -978,16 +981,29 @@ class Run:
         return d
 
     def tester_fix(self, key, text, file, report):
-        """The tester fixes one check; the fix must still pass on its own model, otherwise it is undone."""
+        """The tester fixes one check, and its model if the model shares the mistake. The fixed test must
+        pass on the fixed model, otherwise both are undone."""
+        m = self.cfg["model_file"]
+        hidden = self.dir / "private" / m
+        backup = hidden.read_bytes() if hidden.exists() else None
+        if backup is not None:
+            shutil.copy(hidden, self.work / m)
         self.call("tester", self.work,
-                  f"Referees checked your test against the specification and found this check wrong:\n{text}\n\n"
-                  f"Referee:\n{report[:1500]}\n\nFix only this check in `{file}` so that it enforces exactly "
-                  f"what the specification requires. Keep everything else.", f"tester fix {key}")
+                  f"This check of your test was found wrong against the specification:\n{text}\n\n"
+                  f"Evidence:\n{report[:4000]}\n\nFix only this check in `{file}` so that it enforces exactly "
+                  f"what the specification requires. Keep everything else."
+                  + (f" If your model `{m}` makes the same mistake, fix it too; the test must pass on it."
+                     if backup is not None else ""), f"tester fix {key}")
         git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
-        if not self.recheck_model():
+        ok = True
+        if backup is not None:
+            ok = self.model_check()[0]
+            self.hide_model()
+        if not ok:
             git(self.work, "checkout", "-q", "HEAD", "--", *[x for x in (file, self.cfg["harness_file"])
                                                             if (self.work / x).exists()])
-            self.log(f"the tester's fix of {key} broke the test on its own model; fix undone")
+            hidden.write_bytes(backup)
+            self.log(f"the tester's fix of {key} does not pass on its own model; fix undone")
             return False
         self.stage()
         git(self.work, "commit", "-qm", f"mihenk: tester fix {key}")
@@ -1035,38 +1051,24 @@ class Run:
             self.log(f"removed wrong breaker test {file}")
         return False
 
-    def check_shared_failures(self, limit=6):
-        """A check that BOTH independent solutions fail may be a wrong test. Let the referee look first."""
-        for d in ("sol_a", "sol_b"):
-            if (self.dir / d).exists():
-                self.copy_tests_to(self.dir / d)
-        fa = dict(self.score(self.dir / "sol_a")[2])
-        fb = dict(self.score(self.dir / "sol_b")[2])
-        shared = [k for k in fa if k in fb and k.startswith("tester:")]
-        self.log(f"checks failed by both solutions: {len(shared)}", keys=shared)
-        for k in shared[:limit]:
-            if self.minutes_left() < 30:
-                break
-            self.validate(k, fa[k])
-
-    def distinguish(self, kept):
-        """S*-style: ask for a probe whose output differs between the two solutions; an arbiter decides
-        which output the specification requires. A wrong kept solution gets the scenario as a bug."""
+    def probe_diff(self, name, dir_a, dir_b, focus=""):
+        """The distinguisher writes a probe whose output differs between two implementations (full project
+        copies). Returns (box, probe, line index, output A, output B, outputs) or None."""
         probe = "probe_mihenk" + Path(self.cfg["tester_file"]).suffix
-        box = self.dir / "distinguish"
+        box = self.dir / name
         shutil.rmtree(box, ignore_errors=True)
         shutil.copytree(self.work, box, ignore=shutil.ignore_patterns(".git"))
-        for n in ("a", "b"):
-            shutil.copytree(self.dir / f"sol_{n}", box / f"cand_{n}", ignore=shutil.ignore_patterns(".git", ".mihenk"))
+        for n, d in (("a", dir_a), ("b", dir_b)):
+            shutil.copytree(d, box / f"cand_{n}", ignore=shutil.ignore_patterns(".git", ".mihenk"))
         build = {n: f"cd cand_{n} && cp ../{probe} . && {self.test_cmd(probe)}" for n in ("a", "b")}
         self.call("distinguisher", box,
                   f"Solutions: cand_a/ and cand_b/ (full project copies; the files that differ: "
                   f"{', '.join(self.cfg['editable'])}). Write your probe as `{probe}` in the current directory.\n"
-                  f"Build and run it against A: {build['a']}\nAgainst B: {build['b']}",
-                  "distinguisher")
+                  f"Build and run it against A: {build['a']}\nAgainst B: {build['b']}" + (f"\n\n{focus}" if focus else ""),
+                  f"distinguisher {name}")
         if not (box / probe).exists():
             self.log("distinguisher wrote no probe")
-            return
+            return None
         outs = {}
         for n in ("a", "b"):
             try:
@@ -1080,10 +1082,13 @@ class Run:
             i = min(len(outs["a"]), len(outs["b"]))
             diff = (i, (outs["a"] + ["<end>"])[i], (outs["b"] + ["<end>"])[i])
         if diff is None:
-            self.log("distinguisher: the two solutions behave the same on the probe")
-            return
-        i, x, y = diff
-        # like the referees: a copy without the solution source, removed with its scratch files afterwards
+            self.log("distinguisher: the two implementations behave the same on the probe")
+            return None
+        return (box, probe) + diff + (outs,)
+
+    def arbitrate(self, box, probe, i, x, y, outs):
+        """One concrete question: which of two output lines does the specification require? The arbiter works
+        in a copy without the solution source, removed with its scratch files afterwards."""
         seat = self.blind_copy("arbiter")
         shutil.copy(box / probe, seat / probe)
         try:
@@ -1094,7 +1099,17 @@ class Run:
         finally:
             shutil.rmtree(seat, ignore_errors=True)
         first = last_word(verdict, ("A", "B", "NEITHER", "OPEN")) or "OPEN"
-        self.log(f"distinguisher: outputs differ at line {i + 1} (A: {x[:60]} | B: {y[:60]}); arbiter says {first}")
+        self.log(f"outputs differ at line {i + 1} (A: {x[:60]} | B: {y[:60]}); arbiter says {first}")
+        return first, verdict
+
+    def distinguish(self, kept):
+        """S*-style: ask for a probe whose output differs between the two solutions; an arbiter decides
+        which output the specification requires. A wrong kept solution gets the scenario as a bug."""
+        found = self.probe_diff("distinguish", self.dir / "sol_a", self.dir / "sol_b")
+        if not found:
+            return
+        box, probe, i, x, y, outs = found
+        first, verdict = self.arbitrate(box, probe, i, x, y, outs)
         wrong = {"A": "b", "B": "a", "NEITHER": "both"}.get(first)
         if wrong in (kept, "both"):
             key = f"probe:{i + 1}"
@@ -1102,8 +1117,27 @@ class Run:
             self.extra_meta[key] = {"file": probe, "source": (box / probe).read_text(), "line": i, "bad": mine,
                                     "good": None if wrong == "both" else other}
             self.extra_bugs.append((key, f"A distinguishing scenario shows a bug in the current solution.\n"
-                                         f"Probe output line {i + 1}: current solution prints {(x if kept == 'a' else y)!r}.\n"
+                                         f"Probe output line {i + 1}: current solution prints {mine!r}.\n"
                                          f"Arbiter (judged against the specification):\n{verdict[:1200]}"))
+
+    def settle(self, key, text, model_dir, other_dir):
+        """Is a test check right? The tester's model passes it, another implementation fails it. Instead of
+        asking a referee to read the whole test, the distinguisher turns the disagreement into one concrete
+        scenario and the arbiter decides which output the specification requires.
+        Returns ('right' | 'wrong' | 'undecided', report)."""
+        focus = (f"Focus: this test check passes on A and fails on B. Aim your scenarios at the behaviour it is "
+                 f"about:\n{text[-600:]}")
+        found = self.probe_diff("settle", model_dir, other_dir, focus)
+        if not found:
+            return "undecided", ""
+        box, probe, i, x, y, outs = found
+        first, verdict = self.arbitrate(box, probe, i, x, y, outs)
+        # A is the tester's model: if the specification requires B, allows both or requires neither,
+        # the check enforces something the specification does not require
+        result = "right" if first == "A" else "wrong"
+        report = (f"Scenario ({probe}, output line {i + 1}): your model prints {x!r}, another implementation "
+                  f"prints {y!r}.\nArbiter:\n{verdict[:1200]}\nProbe source:\n{(box / probe).read_text()[:2500]}")
+        return result, report
 
     def diff_solutions(self):
         """Differential check: tests that one solution passes and the other fails point at bugs."""
@@ -1344,15 +1378,12 @@ class Run:
                     + [(self.run_solver, {"name": n, "msg": msg, "level": lvl_s}) for n in names])
             self.log(f"tester{', modeler' if new_code else ''} and {len(names)} solver(s) run at the same time")
             self.parallel(jobs)
-            if new_code:
-                self.cross_check()
             self.phase_solvers(names=names, msg=msg)
         else:
             if tester and not self.existing_code():
                 self.prepare_modeler()
                 self.phase_tester()
                 self.run_modeler()
-                self.cross_check()
             elif tester:
                 self.phase_tester()
             if solvers:

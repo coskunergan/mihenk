@@ -20,7 +20,7 @@ The loop is run by the script, not by an LLM manager. It commits a change only i
 
 What makes a decision trustworthy here:
 - **Only test results decide.** A change is committed only if failing checks go down and no rule that passed before now fails. Roles never decide by saying so.
-- **The test is checked three ways before it decides anything:** against the tester's own model, against an independent model, and on the checks both solutions fail. Every referee decision takes two referees; a split excludes the check.
+- **The test is checked before it decides anything:** it must pass on the tester's own model, then the independent implementations (the modeler's model and the solutions) vote on it. A check most of them fail is turned into one short concrete scenario by the distinguisher, and the arbiter decides which output the specification requires. A wrong check goes back to the tester; an undecided one is excluded. (Measured: referees reading a whole test were right on 4 of 7 checks in 51 minutes; the arbiter on one concrete scenario was right in 4 minutes.)
 - **Roles that judge the specification never see the solution:** referees and the arbiter work in copies without it. Workers and breakers cannot change tests, harness or interface files; such changes are undone.
 - **A bug without a test** (from the distinguisher or the goal checker) is closed only when its finder no longer sees it.
 - **Limits:** at most 40 worker calls, per-role timeouts, `--minutes` for the whole run (0 means no limit).
@@ -42,7 +42,7 @@ What makes a decision trustworthy here:
 | Planner | `agents/mihenk-planner.md` | Picks the profile. |
 | Assessor | `agents/mihenk-assessor.md` | Rates how much thinking a job needs (level 0-4). |
 | Tester | `agents/mihenk-tester.md` | Writes a test from the specification alone: a reference model, long random sequences, limits and fault injection. Proves the test on its own model before it is used. |
-| Modeler | `agents/mihenk-modeler.md` | Writes a second reference model from the specification alone, without seeing the tester's files. Used to cross-check the tester's test. |
+| Modeler | `agents/mihenk-modeler.md` | Writes a second reference model from the specification alone, without seeing the tester's files. One of the voters on the tester's test. |
 | Referee | `agents/mihenk-referee.md` | Decides whether a failing check follows the specification, before anyone changes the code to satisfy it. |
 | Solver | `agents/mihenk-solver.md` | Writes one complete solution; two solvers work independently. |
 | Distinguisher | `agents/mihenk-distinguisher.md` | Writes a probe whose output differs between the two solutions (after S*). |
