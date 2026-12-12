@@ -54,7 +54,7 @@ The project directory holds the task, the interface files and a `mihenk.json`:
 
 ```json
 {
-  "task": "GOREV.md",
+  "task": "TASK.md",
   "editable": ["kv.c"],
   "basic_test": "make test",
   "test_template": "cc -std=c11 -Wall -Wextra -O2 kv.c flash_sim.c {file} -o {bin} && ./{bin}",
@@ -68,7 +68,7 @@ With `--sandbox`, each role sees only its own working directory. The two solvers
 
 ## Benchmark
 
-`benchmark/kvstore/` contains a power-fail-safe key-value store on simulated NOR flash (4 × 2048-byte sectors, 2 KB RAM, transactions, wear levelling, power cuts at any write or erase). The task text (`GOREV.md`) is in Turkish. The hidden test (38 checks) is intentionally not published, so that it stays useful.
+`benchmark/kvstore/` contains a power-fail-safe key-value store on simulated NOR flash (4 × 2048-byte sectors, 2 KB RAM, transactions, wear levelling, power cuts at any write or erase). The task text (`TASK.md`) is in Turkish. The hidden test (38 checks) is intentionally not published, so that it stays useful.
 
 Results so far. One run each, Qwen4-35B-A3B at 4 bit, local, single prompt, isolated sandbox:
 

@@ -152,6 +152,7 @@ class Run:
         self.project = Path(args.project).resolve()
         cfg_path = Path(args.config) if args.config else self.project / "mihenk.json"
         self.cfg = json.loads(cfg_path.read_text())
+        self.cfg.setdefault("task", "TASK.md")
         self.cfg.setdefault("model", "masaustu/qwen4#low")
         self.cfg.setdefault("tester_file", "test_mihenk.c")
         self.cfg.setdefault("model_file", "model_mihenk.c")
