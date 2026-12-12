@@ -14,9 +14,78 @@ Three layers:
 |---|---|---|
 | Control | `mihenk.py` (Python, standard library) | Picks the profile through the planner, calls the roles in order or in parallel, runs the tests, commits or reverts, applies the thinking budgets. All decisions are made here. |
 | Agent runtime | OpenCode, `opencode run --agent mihenk-<role>` | Runs one role in a fresh session with its tools (read, edit, shell) and permissions. OpenCode's own subagents and manager agents are not used. |
-| Model | a local model behind an OpenAI-compatible server (here Qwen4-35B-A3B on Radiance via llama-swap) | Thinks and writes. Roles that run one at a time use the full-context model (`model`, 256K); roles that run at the same time use a parallel server (`model_parallel`, 3 requests x 128K). |
+| Model | a local model behind an OpenAI-compatible server (here Qwen4-35B-A3B on Radiance via llama-swap) | Thinks and writes. Roles that run one at a time use the full-context model (`model`, 256K); roles that run at the same time use a parallel server (`model_parallel`, 2 requests x 192K). |
 
 The loop is run by the script, not by an LLM manager. It commits a change only if more tests pass, and reverts it if fewer pass. The roles do work; they do not make decisions. Only one function of the script starts the agent runtime, so another runtime could replace OpenCode; the role files would have to be adapted.
+
+**Flow.** The whole run (profile `heavy`, new code). Boxes are roles (OpenCode agents); diamonds are decisions the script makes from test results.
+
+```mermaid
+flowchart TD
+    T([TASK.md + interface files]) --> P[Planner: pick a profile]
+    P -->|review| RV[Two reviewers in parallel, then merger] --> ANS([answer.md])
+    P -->|single| CO[One coder does the whole task] --> REP
+    P -->|heavy / medium / light| PAR
+
+    subgraph PAR [In parallel, 2 slots, each role in its own copy]
+        TE[Tester: test + harness + reference model + coverage map]
+        MO[Modeler: independent second model from the specification]
+        SA[Solver a]
+        SB[Solver b]
+    end
+
+    TE --> G1{Test passes on the tester's own model?}
+    G1 -->|no, up to 2 fixes| TE
+    G1 -->|still no| STOP([Run stops: the test cannot be trusted])
+    G1 -->|yes| HIDE[Model hidden from all solvers]
+    HIDE --> X{Cross-check: test against the independent model}
+    MO --> X
+    X -->|rule fails there| J1[Two referees, each in a copy without the solution]
+    J1 -->|both: test right| KEEP[Check stays in the gate]
+    J1 -->|both: test wrong| TF[Tester fixes the check, re-proven on its model]
+    J1 -->|split| DIS[Check excluded from the gate]
+    X -->|no difference| SH
+    KEEP --> SH
+    TF --> SH
+    DIS --> SH
+
+    SA --> SH{Checks both solutions fail?}
+    SB --> SH
+    SH -->|yes| J2[Two referees] --> RANK
+    SH -->|no| RANK[Keep the solution with the fewest failing rules, then checks]
+    RANK --> DI[Distinguisher: probe whose output differs between a and b]
+    DI --> AR[Arbiter, in a copy without the solution: which output is required?]
+    AR -->|kept solution wrong| BUGS[(Open bugs)]
+    AR -->|kept solution right| LOOP
+
+    subgraph LOOP [Loop, one job at a time, 256K]
+        S{Any failing check or open bug?}
+        S -->|yes| W[Worker fixes one bug]
+        W --> A{Fewer failing checks and no rule that passed now fails?}
+        A -->|yes| C[Commit]
+        A -->|no| R[Revert, raise the thinking level]
+        R -->|2 failed attempts| ARC[Architect: design change] --> W
+        R -->|4 attempts without progress| GIVE[Give up on this bug]
+        C --> S
+        GIVE --> S
+        S -->|no| BR[Breaker: new test for a missed violation]
+        BR --> V{Fails? Two referees: is the test right?}
+        V -->|right| S
+        V -->|wrong| RM[Breaker test removed] --> S
+        V -->|nothing found twice in a row| GC[Goal checker: does the change do what the task asked?]
+        GC -->|missing| S
+    end
+    BUGS --> S
+    GC -->|done| REP[Reporter: report.md in the task's language]
+    REP --> FIN([report.md])
+```
+
+What makes a decision trustworthy here:
+- **Only test results decide.** A change is committed only if failing checks go down and no rule that passed before now fails. Roles never decide by saying so.
+- **The test is checked three ways before it decides anything:** against the tester's own model, against an independent model, and on the checks both solutions fail. Every referee decision takes two referees; a split excludes the check.
+- **Roles that judge the specification never see the solution:** referees and the arbiter work in copies without it. Workers and breakers cannot change tests, harness or interface files; such changes are undone.
+- **A bug without a test** (from the distinguisher or the goal checker) is closed only when its finder no longer sees it.
+- **Limits:** at most 40 worker calls, per-role timeouts, `--minutes` for the whole run (0 means no limit).
 
 **Profiles.** A planner reads the task and picks a profile (`--profile` overrides it):
 
@@ -35,6 +104,7 @@ The loop is run by the script, not by an LLM manager. It commits a change only i
 | Planner | `agents/mihenk-planner.md` | Picks the profile. |
 | Assessor | `agents/mihenk-assessor.md` | Rates how much thinking a job needs (level 0-4). |
 | Tester | `agents/mihenk-tester.md` | Writes a test from the specification alone: a reference model, long random sequences, limits and fault injection. Proves the test on its own model before it is used. |
+| Modeler | `agents/mihenk-modeler.md` | Writes a second reference model from the specification alone, without seeing the tester's files. Used to cross-check the tester's test. |
 | Referee | `agents/mihenk-referee.md` | Decides whether a failing check follows the specification, before anyone changes the code to satisfy it. |
 | Solver | `agents/mihenk-solver.md` | Writes one complete solution; two solvers work independently. |
 | Distinguisher | `agents/mihenk-distinguisher.md` | Writes a probe whose output differs between the two solutions (after S*). |
@@ -43,6 +113,8 @@ The loop is run by the script, not by an LLM manager. It commits a change only i
 | Breaker | `agents/mihenk-breaker.md` | Read-only on the source. Writes tests that prove a violation, reports early. |
 | Architect | `agents/mihenk-architect.md` | Called only when a bug resists two fixes. Decides how the design must change. |
 | Goal checker | `agents/mihenk-checker.md` | After the tests pass, checks that the change does what the task asked. |
+| Reporter | `agents/mihenk-reporter.md` | Writes the final report from the run's facts, in the task's language. |
+| Coder | `agents/mihenk-coder.md` | Profile `single` only: the plain single agent, for comparison. |
 | Reviewer, merger | `agents/mihenk-reviewer.md`, `agents/mihenk-merger.md` | Profile `review`: two independent answers, disagreements checked in the code. |
 
 **Language.** Every working role thinks and writes in English, where the model is strongest. Only the user-facing results (the final report and the answer of a review) are written in the language of the task, so a Turkish task gets a Turkish report and an English task an English one.
