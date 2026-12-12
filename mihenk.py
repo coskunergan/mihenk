@@ -34,7 +34,8 @@ import urllib.parse
 from pathlib import Path
 
 ROLE_TIMEOUT = {"tester": 30, "solver": 30, "worker": 25, "breaker": 25, "architect": 20, "referee": 15,
-                "assessor": 3, "planner": 3, "reviewer": 20, "merger": 20}  # minutes
+                "assessor": 3, "planner": 3, "reviewer": 20, "merger": 20, "distinguisher": 20, "arbiter": 10,
+                "checker": 10}  # minutes
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 PASSED = re.compile(r"PASSED\s+(\d+)\s*/\s*(\d+)")
 FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
@@ -42,15 +43,20 @@ FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
 
 # Thinking budget (tokens) per difficulty level. A short difficulty check sets the level of each job;
 # a job that fails at its level is retried one level higher.
-BUDGET_LEVELS = [1000, 3000, 8000, 20000, 50000]
-ROLE_START = {"tester": 2, "solver": 2, "worker": 1, "breaker": 1, "architect": 2, "referee": 1, "assessor": 0,
-              "planner": 1}
+BUDGET_LEVELS = [2000, 4000, 8000, 16000, 32000]
+ROLE_START = {"tester": 2, "solver": 2, "worker": 2, "breaker": 1, "architect": 3, "referee": 1, "assessor": 0,
+              "planner": 0, "distinguisher": 2, "arbiter": 1, "checker": 1, "reviewer": 1, "merger": 1}
+# Roles that write code never go below this level: on Qwen4 a 4k thinking budget was measured too short for coding.
+ROLE_MIN = {"tester": 2, "solver": 2, "worker": 1, "distinguisher": 1}
 # Profiles: which roles a job uses, the most breaker rounds, and a shift added to every assessed thinking level.
 PROFILES = {
     "agir":     {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1},
     "orta":     {"tester": True,  "solvers": 1, "breaker_rounds": 1, "architect": False, "level_shift": 0},
     "hafif":    {"tester": True,  "solvers": 1, "breaker_rounds": 0, "architect": False, "level_shift": -1},
     "inceleme": {"tester": False, "solvers": 0, "breaker_rounds": 0, "architect": False, "level_shift": 0},
+    # baseline: one solver and the existing basic test only, no other role (for measuring what the harness adds)
+    "tek":      {"tester": False, "solvers": 1, "breaker_rounds": 0, "architect": False, "level_shift": 0,
+                 "baseline": True},
 }
 DEFAULT_PLAN = {"profile": "agir", **PROFILES["agir"], "reason": "default"}
 
@@ -168,6 +174,8 @@ class Run:
         self.disputed = set()   # test checks the referee judged wrong and the tester could not fix
         self.validated = set()  # test checks the referee already judged
         self.level = {}         # job key -> current thinking level (raised when a job fails)
+        self.extra_bugs = []    # bugs found without a test (distinguisher, goal checker): (key, text)
+        self.goal_checked = False
         self.plan = dict(DEFAULT_PLAN)
         self.forced_profile = getattr(args, "profile", None)
         self.question = getattr(args, "question", None)
@@ -251,7 +259,7 @@ class Run:
             level = ROLE_START.get(role, 1)
         if role not in ("assessor", "planner"):
             level += self.plan.get("level_shift", 0)
-        level = max(0, min(level, len(BUDGET_LEVELS) - 1))
+        level = max(ROLE_MIN.get(role, 0), min(level, len(BUDGET_LEVELS) - 1))
         if self.proxy:
             self.proxy.budget = BUDGET_LEVELS[level]
             before = dict(self.proxy.usage)
@@ -508,6 +516,8 @@ class Run:
         if len(results) == 2:
             self.diff_solutions()
             self.check_shared_failures()
+            if self.minutes_left() > 30:
+                self.distinguish(best[1])
 
     def model_cmd(self):
         """The test command with the editable source replaced by the tester's model."""
@@ -585,6 +595,57 @@ class Run:
                 break
             self.validate(k, fa[k])
 
+    def distinguish(self, kept):
+        """S*-style: ask for a probe whose output differs between the two solutions; an arbiter decides
+        which output the specification requires. A wrong kept solution gets the scenario as a bug."""
+        probe = "probe_mihenk" + Path(self.cfg["tester_file"]).suffix
+        box = self.dir / "distinguish"
+        shutil.rmtree(box, ignore_errors=True)
+        shutil.copytree(self.work, box, ignore=shutil.ignore_patterns(".git"))
+        for n in ("a", "b"):
+            (box / f"cand_{n}").mkdir()
+            for f in self.cfg["editable"]:
+                shutil.copy(self.dir / f"sol_{n}" / f, box / f"cand_{n}" / Path(f).name)
+        build = {n: self.test_cmd(probe).replace(self.cfg["editable"][0], f"cand_{n}/{Path(self.cfg['editable'][0]).name}", 1)
+                 for n in ("a", "b")}
+        self.call("distinguisher", box,
+                  f"Solutions: cand_a/{Path(self.cfg['editable'][0]).name} and cand_b/{Path(self.cfg['editable'][0]).name}. "
+                  f"Name your probe `{probe}`.\nBuild and run it against A: {build['a']}\nAgainst B: {build['b']}",
+                  "distinguisher")
+        if not (box / probe).exists():
+            self.log("distinguisher wrote no probe")
+            return
+        outs = {}
+        for n in ("a", "b"):
+            try:
+                r = subprocess.run(build[n], shell=True, cwd=box, capture_output=True, text=True,
+                                   timeout=self.cfg["test_timeout"])
+                outs[n] = (r.stdout + r.stderr).splitlines()
+            except subprocess.TimeoutExpired:
+                outs[n] = ["timeout"]
+        diff = next(((i, x, y) for i, (x, y) in enumerate(zip(outs["a"], outs["b"])) if x != y), None)
+        if diff is None and len(outs["a"]) != len(outs["b"]):
+            i = min(len(outs["a"]), len(outs["b"]))
+            diff = (i, (outs["a"] + ["<end>"])[i], (outs["b"] + ["<end>"])[i])
+        if diff is None:
+            self.log("distinguisher: the two solutions behave the same on the probe")
+            return
+        i, x, y = diff
+        shutil.copy(box / probe, self.work / probe)
+        verdict = self.call("arbiter", self.work,
+                            f"Probe source: {probe}\nFirst differing output line (line {i + 1}):\nA: {x}\nB: {y}\n"
+                            f"Output of A up to there:\n" + "\n".join(outs["a"][max(0, i - 15):i + 1]),
+                            "arbiter")
+        (self.work / probe).unlink(missing_ok=True)
+        first = (verdict.strip().split() or ["OPEN"])[0].strip("`*").upper()
+        self.log(f"distinguisher: outputs differ at line {i + 1} (A: {x[:60]} | B: {y[:60]}); arbiter says {first}")
+        wrong = {"A": "b", "B": "a", "NEITHER": "both"}.get(first)
+        if wrong in (kept, "both"):
+            key = f"probe:{i + 1}"
+            self.extra_bugs.append((key, f"A distinguishing scenario shows a bug in the current solution.\n"
+                                         f"Probe output line {i + 1}: current solution prints {(x if kept == 'a' else y)!r}.\n"
+                                         f"Arbiter (judged against the specification):\n{verdict[:1200]}"))
+
     def diff_solutions(self):
         """Differential check: tests that one solution passes and the other fails point at bugs."""
         tests = self.collect_tests(self.work)
@@ -598,7 +659,7 @@ class Run:
         if n == 2 and self.plan.get("architect", True):
             self.call("architect", self.work,
                       f"This bug resisted two fix attempts.\n{text}\n\n"
-                      f"Handoff notes are in .mihenk/handoff.md if present. All test commands:\n{tests_txt}",
+                      f"Handoff notes (last 4000 characters):\n{self.handoff()}\nAll test commands:\n{tests_txt}",
                       f"architect {key}", level=max(3, self.level.get(key, 1)))
         if n >= 4:
             self.stuck.add(key)
@@ -616,12 +677,14 @@ class Run:
             git(self.work, "checkout", "-q", "HEAD", "--", *self.protected())
             self.log("worker changed a test file; reverted")
         after, total2, fails = self.score(self.work)
-        if after > before:
+        changed = bool(git(self.work, "status", "--porcelain", "--", *self.cfg["editable"]).strip())
+        no_test = key.startswith(("probe:", "goal"))
+        if after > before or (no_test and changed and after >= before):
             git(self.work, "add", "-A")
             git(self.work, "commit", "-qm", f"mihenk: fix {key} ({after}/{total2})")
             self.log(f"accepted: {before} -> {after}/{total2}")
             self.external_score(self.work, "after fix")
-            if key not in {k for k, _ in fails}:
+            if key not in {k for k, _ in fails} or no_test:
                 self.attempts.pop(key, None)
                 if design.exists():
                     design.unlink()
@@ -635,6 +698,10 @@ class Run:
             return
         if "DESIGN QUESTION:" in report and self.attempts.get(key, 0) < 2:
             self.attempts[key] = 2   # go to the architect next
+
+    def handoff(self):
+        h = self.work / ".mihenk" / "handoff.md"
+        return h.read_text(errors="replace")[-4000:] if h.exists() else "(none)"
 
     def protected(self):
         return [f for f in [self.cfg["tester_file"]] + [p.name for p in self.work.glob(self.cfg["breaker_glob"])]
@@ -658,22 +725,41 @@ class Run:
                  says_bug="BUG FOUND" in report)
         return bool(found)
 
+    def goal_check(self):
+        """Tests pass; a read-only checker compares the change with the task. Returns True if work was added."""
+        self.goal_checked = True
+        start = git(self.work, "rev-list", "--max-parents=0", "HEAD").strip()
+        diff = git(self.work, "diff", start, "HEAD", "--", *self.cfg["editable"])[:12000]
+        out = self.call("checker", self.work, f"The change (diff from the start of this run):\n{diff}", "goal check")
+        first = (out.strip().split() or ["DONE"])[0].strip("`*").upper()
+        self.log(f"goal check: {first}")
+        if first == "MISSING":
+            self.extra_bugs.append(("goal", f"A goal check found the task not fully done:\n{out[:1500]}"))
+            return True
+        return False
+
     def loop(self):
         clean_rounds, breaker_round = 0, 1
         while self.minutes_left() > 5:
             passed, total, fails = self.score(self.work)
             fails = [(k, t) for k, t in fails if k not in self.stuck]
             self.log(f"score {passed}/{total}, open failures {len(fails)}")
+            if not fails and self.extra_bugs:
+                fails = [self.extra_bugs[0]]
             if fails:
                 clean_rounds = 0
                 tests_txt = "\n".join(f"- {c}" for _, c in self.collect_tests(self.work))
+                before = self.score(self.work)[0]
                 self.fix(*fails[0], tests_txt)
+                if self.extra_bugs and fails[0] == self.extra_bugs[0]:
+                    if self.attempts.get(fails[0][0]) is None or fails[0][0] in self.stuck:
+                        self.extra_bugs.pop(0)  # fixed (attempts cleared) or given up
                 continue
-            if breaker_round > self.plan.get("breaker_rounds", 6):
-                self.log("done: all tests pass and the profile's breaker rounds are used up")
-                return
-            if clean_rounds >= 2:
-                self.log("done: all tests pass and two breaker rounds found nothing")
+            done = breaker_round > self.plan.get("breaker_rounds", 6) or clean_rounds >= 2
+            if done:
+                if not self.plan.get("baseline") and not self.goal_checked and self.goal_check():
+                    continue
+                self.log("done: all tests pass" + (" and the goal check found nothing missing" if self.goal_checked else ""))
                 return
             if self.phase_breaker(breaker_round):
                 clean_rounds = 0
@@ -688,6 +774,8 @@ class Run:
         if self.plan["profile"] == "inceleme":
             self.phase_review()
             return
+        if self.plan.get("baseline"):
+            self.log("baseline profile: one solver with the basic test only")
         if self.plan.get("tester", True):
             self.phase_tester()
         if int(self.plan.get("solvers", 2)) > 0:
