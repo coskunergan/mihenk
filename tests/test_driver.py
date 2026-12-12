@@ -469,6 +469,33 @@ class ReviewFixTests(unittest.TestCase):
                 r.parallel([(long, {}), (bad, {})])
             self.assertLess(time.time() - t, 10)
 
+    def test_arbiter_works_in_a_copy_without_the_solution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            for n, line in (("a", "echo one"), ("b", "echo two")):
+                d = r.dir / f"sol_{n}"
+                shutil.copytree(r.work, d)
+                (d / "sol.sh").write_text(line + "\n")
+            seen = []
+
+            def call(role, workdir, message, title, level=None, slot=0):
+                w = Path(workdir)
+                if role == "distinguisher":
+                    (w / "probe_mihenk.sh").write_text("sh sol.sh\n")
+                if role == "arbiter":
+                    seen.append((w, (w / "sol.sh").exists(), (w / "probe_mihenk.sh").exists()))
+                    (w / "referee_check.sh").write_text("scratch\n")
+                return "B"
+            r.call = call
+            r.distinguish("a")
+            w, has_solution, has_probe = seen[0]
+            self.assertNotEqual(w, r.work)
+            self.assertFalse(has_solution)
+            self.assertTrue(has_probe)
+            self.assertFalse(w.exists(), "the arbiter's copy and its scratch files are removed")
+            self.assertFalse((r.work / "referee_check.sh").exists())
+            self.assertIn("probe:1", r.extra_meta, "B was right, so the kept solution a has a bug")
+
 
 class ProxyTests(unittest.TestCase):
     def test_chunked_body_and_path_prefix(self):

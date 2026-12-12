@@ -263,7 +263,8 @@ class Run:
         rule = '{"action": "websearch", "resource": "*", "effect": "deny"}'
         perms = re.search(r'^\s*"permissions"\s*:\s*\[', text, re.M)
         if perms:   # the user already has a permissions list: add the rule to it instead of a second key
-            text = text[:perms.end()] + rule + "," + text[perms.end():]
+            empty = text[perms.end():].lstrip().startswith("]")
+            text = text[:perms.end()] + rule + ("" if empty else ",") + text[perms.end():]
         else:
             i = text.index("{") + 1
             text = text[:i] + f'\n  "permissions": [{rule}],' + text[i:]
@@ -1082,12 +1083,16 @@ class Run:
             self.log("distinguisher: the two solutions behave the same on the probe")
             return
         i, x, y = diff
-        shutil.copy(box / probe, self.work / probe)
-        verdict = self.call("arbiter", self.work,
-                            f"Probe source: {probe}\nFirst differing output line (line {i + 1}):\nA: {x}\nB: {y}\n"
-                            f"Output of A up to there:\n" + "\n".join(outs["a"][max(0, i - 15):i + 1]),
-                            "arbiter")
-        (self.work / probe).unlink(missing_ok=True)
+        # like the referees: a copy without the solution source, removed with its scratch files afterwards
+        seat = self.blind_copy("arbiter")
+        shutil.copy(box / probe, seat / probe)
+        try:
+            verdict = self.call("arbiter", seat,
+                                f"Probe source: {probe}\nFirst differing output line (line {i + 1}):\nA: {x}\nB: {y}\n"
+                                f"Output of A up to there:\n" + "\n".join(outs["a"][max(0, i - 15):i + 1]),
+                                "arbiter")
+        finally:
+            shutil.rmtree(seat, ignore_errors=True)
         first = last_word(verdict, ("A", "B", "NEITHER", "OPEN")) or "OPEN"
         self.log(f"distinguisher: outputs differ at line {i + 1} (A: {x[:60]} | B: {y[:60]}); arbiter says {first}")
         wrong = {"A": "b", "B": "a", "NEITHER": "both"}.get(first)
