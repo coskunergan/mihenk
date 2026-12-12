@@ -55,7 +55,9 @@ JOB_FACTOR = 4
 FLOOR_BUDGET = 1000
 ROLE_MIN = {"tester": 2, "solver": 2, "worker": 1, "distinguisher": 1}
 # Roles that only read and explain never go above this level (a review question took 20 minutes at level 3).
-ROLE_MAX = {"reviewer": 2, "merger": 2, "reporter": 1, "checker": 2}
+ROLE_MAX = {"reviewer": 2, "merger": 2, "reporter": 1, "checker": 2,
+            # level 4 is only for the architect: with heavy's +1 every worker and solver ran at 32k per request
+            "worker": 3, "solver": 3, "tester": 3, "breaker": 3, "distinguisher": 3, "referee": 2, "arbiter": 2}
 # Profiles: which roles a job uses, the most breaker rounds, and a shift added to every assessed thinking level.
 PROFILES = {
     "heavy":     {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1},
@@ -609,7 +611,7 @@ class Run:
         notes = best[2] / ".mihenk" / "solution-notes.md"
         if notes.exists():
             shutil.copy(notes, self.work / ".mihenk" / "solution-notes.md")
-        git(self.work, "add", "-A")
+        self.stage()
         git(self.work, "commit", "-qm", f"mihenk: solver {best[1]} ({best[0]})")
         self.log(f"kept solver {best[1]}", scores={n: p for p, n, _ in results})
         if len(results) == 2:
@@ -639,7 +641,7 @@ class Run:
         private = self.dir / "private"
         private.mkdir(exist_ok=True)
         shutil.move(str(m), private / m.name)
-        git(self.work, "add", "-A")
+        self.stage()
         git(self.work, "commit", "-qm", "mihenk: tester")
 
     def validate(self, key, text):
@@ -665,7 +667,7 @@ class Run:
                       f"Referee:\n{report[:1500]}\n\nFix only this check in `{file}` so that it enforces exactly "
                       f"what the specification requires. Keep everything else.", f"tester fix {key}")
             git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
-            git(self.work, "add", "-A")
+            self.stage()
             git(self.work, "commit", "-qm", f"mihenk: tester fix {key}")
             still = key in {k for k, _ in self.score(self.dir / "sol_a")[2]} and \
                 key in {k for k, _ in self.score(self.dir / "sol_b")[2]}
@@ -778,7 +780,7 @@ class Run:
         changed = bool(git(self.work, "status", "--porcelain", "--", *self.cfg["editable"]).strip())
         no_test = key.startswith(("probe:", "goal"))
         if after > before or (no_test and changed and after >= before):
-            git(self.work, "add", "-A")
+            self.stage()
             git(self.work, "commit", "-qm", f"mihenk: fix {key} ({after}/{total2})")
             self.log(f"accepted: {before} -> {after}/{total2}")
             self.external_score(self.work, "after fix")
@@ -797,6 +799,14 @@ class Run:
         if "DESIGN QUESTION:" in report and self.attempts.get(key, 0) < 2:
             self.attempts[key] = 2   # go to the architect next
 
+    def stage(self):
+        """Stage the editable files, the test files and .mihenk notes only; scratch copies a role made stay out."""
+        files = list(self.cfg["editable"]) + self.protected()
+        git(self.work, "add", "-A", "--", *[f for f in files if (self.work / f).exists()] + [".mihenk"])
+        for f in git(self.work, "ls-files", "--others", "--exclude-standard").split():
+            if f not in files and not f.startswith(".mihenk/"):
+                self.log(f"untracked file left out of the commit: {f}")
+
     def handoff(self):
         h = self.work / ".mihenk" / "handoff.md"
         return h.read_text(errors="replace")[-4000:] if h.exists() else "(none)"
@@ -814,7 +824,7 @@ class Run:
         new = {p.name for p in self.work.glob(self.cfg["breaker_glob"])} - before
         git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])  # breaker is read-only on the source
         if new:
-            git(self.work, "add", "-A")
+            git(self.work, "add", "--", *sorted(new))
             git(self.work, "commit", "-qm", f"mihenk: breaker {round_no}")
         _, _, fails = self.score(self.work)
         found = [(k, t) for k, t in fails if any(k.startswith(Path(n).stem) for n in new)]
