@@ -28,7 +28,7 @@ import sys
 import time
 from pathlib import Path
 
-ROLE_TIMEOUT = {"tester": 30, "solver": 30, "worker": 25, "breaker": 25, "architect": 20}  # minutes
+ROLE_TIMEOUT = {"tester": 30, "solver": 30, "worker": 25, "breaker": 25, "architect": 20, "referee": 15}  # minutes
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 PASSED = re.compile(r"PASSED\s+(\d+)\s*/\s*(\d+)")
 FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
@@ -41,6 +41,7 @@ class Run:
         self.cfg = json.loads(cfg_path.read_text())
         self.cfg.setdefault("model", "masaustu/qwen4#low")
         self.cfg.setdefault("tester_file", "test_mihenk.c")
+        self.cfg.setdefault("model_file", "model_mihenk.c")
         self.cfg.setdefault("breaker_glob", "breaker_*.c")
         self.cfg.setdefault("test_timeout", 120)
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -53,7 +54,9 @@ class Run:
         self.score_cmd = args.score_cmd
         self.t0 = time.time()
         self.attempts = {}   # bug key -> number of worker attempts
-        self.stuck = set()   # bug keys given up on
+        self.stuck = set()      # bug keys given up on
+        self.disputed = set()   # test checks the referee judged wrong and the tester could not fix
+        self.validated = set()  # test checks the referee already judged
         self.tests = []      # list of (name, command)
 
     # ---------- logging ----------
@@ -80,7 +83,13 @@ class Run:
             deny = '\n  "permissions": [{"action": "websearch", "resource": "*", "effect": "deny"}],'
             (cfg_dir / "opencode.jsonc").write_text(text[:i] + deny + text[i:])
         for f in self.agents.glob("mihenk-*.md"):
-            shutil.copy(f, cfg_dir / "agents" / f.name)
+            text = f.read_text()
+            if f.stem in ("mihenk-tester", "mihenk-referee"):
+                # these roles judge the specification, never the solution
+                deny = "".join(f'  - action: read\n    resource: "{e}"\n    effect: deny\n' for e in self.cfg["editable"])
+                end = text.index("\n---", 3)
+                text = text[:end] + "\n" + deny.rstrip("\n") + text[end:]
+            (cfg_dir / "agents" / f.name).write_text(text)
         cache = Path.home() / ".cache" / "opencode"
         if cache.exists() and not (self.home / ".cache" / "opencode").exists():
             shutil.copytree(cache, self.home / ".cache" / "opencode", symlinks=True)
@@ -121,9 +130,10 @@ class Run:
         (self.dir / "reports").mkdir(exist_ok=True)
         name = f"{int(time.time() - self.t0):06d}-{role}.txt"
         (self.dir / "reports" / name).write_text(out)
-        report = out[-3000:]
-        self.log(f"{role} done in {(time.time() - t) / 60:.1f} min", report=report[-600:])
-        return report
+        self.log(f"{role} done in {(time.time() - t) / 60:.1f} min", report=out[-600:])
+        for f in Path(workdir).glob("referee_*"):
+            f.unlink()  # the referee's scratch programs never enter the project
+        return out
 
     def bwrap(self, workdir):
         return ["bwrap", "--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev",
@@ -170,9 +180,14 @@ class Run:
             passed, total = passed + a, total + b
             fails = FAILED.findall(out)
             if fails:
+                seen = set()
                 for rule, rest in fails:
-                    failures.append((f"{name}:{rule}", f"$ {cmd}\nFAILED: {rule}{rest}"))
-            elif code != 0:
+                    key = f"{name}:{rule}"
+                    if key in seen or key in self.disputed:
+                        continue
+                    seen.add(key)
+                    failures.append((key, f"$ {cmd}\nFAILED: {rule}{rest}"))
+            elif code != 0 and name not in self.disputed:
                 failures.append((f"{name}", f"$ {cmd}\n{out[-1500:]}"))
         return passed, total, failures
 
@@ -184,12 +199,16 @@ class Run:
 
     # ---------- phases ----------
     def phase_tester(self):
-        f = self.cfg["tester_file"]
+        f, m = self.cfg["tester_file"], self.cfg["model_file"]
+        model_cmd = self.model_cmd()
         self.call("tester", self.work,
-                  f"Write the test into `{f}`. It is built and run with: {self.test_cmd(f)}", "tester")
+                  f"Write the test into `{f}` and the reference model into `{m}`.\n"
+                  f"The test is built and run against the solution with: {self.test_cmd(f)}\n"
+                  f"Prove it against your model with: {model_cmd}", "tester")
         if not (self.work / f).exists():
             self.log("tester wrote no test file; continuing with the basic test only")
             return
+        self.check_model()
         git(self.work, "add", "-A")
         git(self.work, "commit", "-qm", "mihenk: tester")
 
@@ -219,6 +238,83 @@ class Run:
         git(self.work, "commit", "-qm", f"mihenk: solver {best[1]} ({best[0]})")
         self.log(f"kept solver {best[1]}", scores={n: p for p, n, _ in results})
         self.diff_solutions()
+        self.check_shared_failures()
+
+    def model_cmd(self):
+        """The test command with the editable source replaced by the tester's model."""
+        cmd = self.test_cmd(self.cfg["tester_file"])
+        return cmd.replace(self.cfg["editable"][0], self.cfg["model_file"], 1)
+
+    def check_model(self):
+        """The test must pass on the tester's own model. Then the model leaves the project,
+        so that no solver can copy it."""
+        m = self.work / self.cfg["model_file"]
+        if not m.exists():
+            self.log("tester wrote no model file")
+            return
+        p = subprocess.run(self.model_cmd(), shell=True, cwd=self.work, capture_output=True, text=True,
+                           timeout=self.cfg["test_timeout"])
+        out = p.stdout + p.stderr
+        fails = len(FAILED.findall(out))
+        self.log(f"tester test on its own model: exit {p.returncode}, {fails} failures, "
+                 f"{(PASSED.findall(out) or [('?', '?')])[-1]}")
+        private = self.dir / "private"
+        private.mkdir(exist_ok=True)
+        shutil.move(str(m), private / m.name)
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-qm", "mihenk: tester")
+
+    def validate(self, key, text):
+        """Ask the referee whether a failing check follows the specification.
+        Returns True if the test is right. A wrong tester check goes back to the tester once;
+        a wrong breaker test is removed."""
+        if key in self.validated:
+            return key not in self.disputed
+        self.validated.add(key)
+        test = key.split(":")[0]
+        file = self.cfg["tester_file"] if test == "tester" else next(
+            (p.name for p in self.work.glob(self.cfg["breaker_glob"]) if p.stem == test), test)
+        report = self.call("referee", self.work,
+                           f"Test file: {file}\nFailing check:\n{text}", f"referee {key}")
+        iw, ir = report.find("TEST_WRONG"), report.find("TEST_RIGHT")
+        wrong = iw != -1 and (ir == -1 or iw < ir)
+        self.log(f"referee {key}: {'test wrong' if wrong else 'test right'}")
+        if not wrong:
+            return True
+        if test == "tester":
+            self.call("tester", self.work,
+                      f"A referee checked your test against the specification and found this check wrong:\n{text}\n\n"
+                      f"Referee:\n{report[:1500]}\n\nFix only this check in `{file}` so that it enforces exactly "
+                      f"what the specification requires. Keep everything else.", f"tester fix {key}")
+            git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
+            git(self.work, "add", "-A")
+            git(self.work, "commit", "-qm", f"mihenk: tester fix {key}")
+            still = key in {k for k, _ in self.score(self.dir / "sol_a")[2]} and \
+                key in {k for k, _ in self.score(self.dir / "sol_b")[2]}
+            if still:
+                self.disputed.add(key)
+                self.log(f"{key} still fails both solutions after the tester fix; excluded from the gate")
+        else:
+            git(self.work, "rm", "-q", "-f", file)
+            git(self.work, "commit", "-qm", f"mihenk: remove wrong breaker test {file}")
+            self.disputed.add(test)
+            self.log(f"removed wrong breaker test {file}")
+        return False
+
+    def check_shared_failures(self, limit=6):
+        """A check that BOTH independent solutions fail may be a wrong test. Let the referee look first."""
+        for d in ("sol_a", "sol_b"):
+            for f in [self.cfg["tester_file"]]:
+                if (self.work / f).exists():
+                    shutil.copy(self.work / f, self.dir / d / f)
+        fa = dict(self.score(self.dir / "sol_a")[2])
+        fb = dict(self.score(self.dir / "sol_b")[2])
+        shared = [k for k in fa if k in fb and k.startswith("tester:")]
+        self.log(f"checks failed by both solutions: {len(shared)}", keys=shared)
+        for k in shared[:limit]:
+            if self.minutes_left() < 30:
+                break
+            self.validate(k, fa[k])
 
     def diff_solutions(self):
         """Differential check: tests that one solution passes and the other fails point at bugs."""
@@ -264,6 +360,10 @@ class Run:
         else:
             git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
             self.log(f"reverted: {before} -> {after}")
+        if re.search(r"contradict|not required by the spec|specification does not", report, re.I) \
+                and key not in self.validated and not self.validate(key, text):
+            self.attempts.pop(key, None)
+            return
         if "DESIGN QUESTION:" in report and self.attempts.get(key, 0) < 2:
             self.attempts[key] = 2   # go to the architect next
 
@@ -283,7 +383,8 @@ class Run:
             git(self.work, "add", "-A")
             git(self.work, "commit", "-qm", f"mihenk: breaker {round_no}")
         _, _, fails = self.score(self.work)
-        found = [k for k, _ in fails if any(k.startswith(Path(n).stem) for n in new)]
+        found = [(k, t) for k, t in fails if any(k.startswith(Path(n).stem) for n in new)]
+        found = [k for k, t in found if self.validate(k, t)]
         self.log(f"breaker {round_no}: {'bug found' if found else 'nothing found'}", new_files=sorted(new),
                  says_bug="BUG FOUND" in report)
         return bool(found)
