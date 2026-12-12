@@ -26,13 +26,118 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import http.client
+import http.server
+import urllib.parse
 from pathlib import Path
 
-ROLE_TIMEOUT = {"tester": 30, "solver": 30, "worker": 25, "breaker": 25, "architect": 20, "referee": 15}  # minutes
+ROLE_TIMEOUT = {"tester": 30, "solver": 30, "worker": 25, "breaker": 25, "architect": 20, "referee": 15,
+                "assessor": 3, "planner": 3, "reviewer": 20, "merger": 20}  # minutes
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 PASSED = re.compile(r"PASSED\s+(\d+)\s*/\s*(\d+)")
 FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
+
+
+# Thinking budget (tokens) per difficulty level. A short difficulty check sets the level of each job;
+# a job that fails at its level is retried one level higher.
+BUDGET_LEVELS = [1000, 3000, 8000, 20000, 50000]
+ROLE_START = {"tester": 2, "solver": 2, "worker": 1, "breaker": 1, "architect": 2, "referee": 1, "assessor": 0,
+              "planner": 1}
+# Profiles: which roles a job uses, the most breaker rounds, and a shift added to every assessed thinking level.
+PROFILES = {
+    "agir":     {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1},
+    "orta":     {"tester": True,  "solvers": 1, "breaker_rounds": 1, "architect": False, "level_shift": 0},
+    "hafif":    {"tester": True,  "solvers": 1, "breaker_rounds": 0, "architect": False, "level_shift": -1},
+    "inceleme": {"tester": False, "solvers": 0, "breaker_rounds": 0, "architect": False, "level_shift": 0},
+}
+DEFAULT_PLAN = {"profile": "agir", **PROFILES["agir"], "reason": "default"}
+
+
+class BudgetProxy:
+    """Small HTTP proxy between OpenCode and the model server. It adds `reasoning.max_tokens`
+    (the current job's thinking budget) to every chat request and counts the tokens used."""
+
+    def __init__(self, upstream):
+        u = urllib.parse.urlparse(upstream)
+        self.host, self.port_up = u.hostname, u.port or 80
+        self.budget = None
+        self.usage = {"requests": 0, "reasoning": 0, "completion": 0, "prompt": 0}
+        proxy = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def forward(self, body=None):
+                conn = http.client.HTTPConnection(proxy.host, proxy.port_up, timeout=3600)
+                headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length")}
+                if body is not None:
+                    headers["Content-Length"] = str(len(body))
+                conn.request(self.command, self.path, body=body, headers=headers)
+                r = conn.getresponse()
+                self.send_response(r.status)
+                for k, v in r.getheaders():
+                    if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+                        self.send_header(k, v)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                tail = b""
+                while True:
+                    chunk = r.read1(65536)
+                    if not chunk:
+                        break
+                    tail = (tail + chunk)[-16384:]
+                    try:
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                        self.wfile.flush()
+                    except OSError:
+                        break
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                except OSError:
+                    pass  # the client may close as soon as it has the last event
+                proxy.count(tail)
+
+            def do_GET(self):
+                self.forward()
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                if proxy.budget and self.path.endswith("/chat/completions"):
+                    try:
+                        j = json.loads(body)
+                        j["reasoning"] = {"max_tokens": proxy.budget}
+                        body = json.dumps(j).encode()
+                    except ValueError:
+                        pass
+                self.forward(body)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def count(self, tail):
+        """Read the usage block from the end of a response (a streamed SSE response or plain JSON)."""
+        u = None
+        for line in tail.decode(errors="replace").splitlines():
+            line = line.strip()
+            if line.startswith("data:"):
+                line = line[5:].strip()
+            if not line.startswith("{") or '"usage"' not in line:
+                continue
+            try:
+                u = json.loads(line).get("usage") or u
+            except ValueError:
+                continue
+        if u:
+            self.usage["requests"] += 1
+            self.usage["prompt"] += u.get("prompt_tokens", 0)
+            self.usage["completion"] += u.get("completion_tokens", 0)
+            self.usage["reasoning"] += (u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
 
 
 class Run:
@@ -54,12 +159,18 @@ class Run:
         self.sandbox = args.sandbox
         self.score_cmd = args.score_cmd
         self.use_cache = not getattr(args, "no_cache", False)
+        self.budgets = not getattr(args, "no_budget", False)
+        self.proxy = None
         self.cache_root = Path.home() / "mihenk-runs" / "cache"
         self.t0 = time.time()
         self.attempts = {}   # bug key -> number of worker attempts
         self.stuck = set()      # bug keys given up on
         self.disputed = set()   # test checks the referee judged wrong and the tester could not fix
         self.validated = set()  # test checks the referee already judged
+        self.level = {}         # job key -> current thinking level (raised when a job fails)
+        self.plan = dict(DEFAULT_PLAN)
+        self.forced_profile = getattr(args, "profile", None)
+        self.question = getattr(args, "question", None)
         self.tests = []      # list of (name, command)
 
     # ---------- logging ----------
@@ -84,7 +195,12 @@ class Run:
             text = user_cfg.read_text()
             i = text.index("{") + 1
             deny = '\n  "permissions": [{"action": "websearch", "resource": "*", "effect": "deny"}],'
-            (cfg_dir / "opencode.jsonc").write_text(text[:i] + deny + text[i:])
+            text = text[:i] + deny + text[i:]
+            m = re.search(r'"baseURL"\s*:\s*"([^"]+)"', text)
+            if m and self.budgets:
+                self.proxy = BudgetProxy(m.group(1))
+                text = text.replace(m.group(0), f'"baseURL": "http://127.0.0.1:{self.proxy.port}/v1"', 1)
+            (cfg_dir / "opencode.jsonc").write_text(text)
         for f in self.agents.glob("mihenk-*.md"):
             text = f.read_text()
             if f.stem in ("mihenk-tester", "mihenk-referee"):
@@ -110,8 +226,35 @@ class Run:
         git(path, "commit", "-qm", "mihenk: start")
 
     # ---------- running roles ----------
-    def call(self, role, workdir, message, title):
-        """Run one role with OpenCode in a fresh session. Returns the final report text."""
+    def assess(self, role, message, key):
+        """Thinking level for a job. A short assessor call rates a new job; a job that already failed
+        keeps its raised level."""
+        if key in self.level:
+            return self.level[key]
+        if not self.proxy:
+            return ROLE_START.get(role, 1)
+        out = self.call("assessor", self.work, f"Role: {role}\nJob:\n{message[:6000]}", f"assess {key}", level=0)
+        m = re.search(r"LEVEL:\s*([0-4])", out)
+        lvl = int(m.group(1)) if m else ROLE_START.get(role, 1)
+        r = re.search(r"REASON:\s*(.+)", out)
+        self.log(f"assessed {key}: level {lvl}" + (f" ({r.group(1).strip()[:120]})" if r else ""))
+        self.level[key] = lvl
+        return lvl
+
+    def raise_level(self, key):
+        self.level[key] = min(self.level.get(key, 1) + 1, len(BUDGET_LEVELS) - 1)
+        self.log(f"{key}: thinking level raised to {self.level[key]}")
+
+    def call(self, role, workdir, message, title, level=None):
+        """Run one role with OpenCode in a fresh session at a thinking level. Returns the role's whole output."""
+        if level is None:
+            level = ROLE_START.get(role, 1)
+        if role not in ("assessor", "planner"):
+            level += self.plan.get("level_shift", 0)
+        level = max(0, min(level, len(BUDGET_LEVELS) - 1))
+        if self.proxy:
+            self.proxy.budget = BUDGET_LEVELS[level]
+            before = dict(self.proxy.usage)
         minutes = min(ROLE_TIMEOUT[role], max(1, self.minutes_left()))
         cmd = ["opencode", "run", "--standalone", "--auto", "--agent", f"mihenk-{role}",
                "-m", self.cfg["model"], "--title", title, message]
@@ -133,7 +276,12 @@ class Run:
         (self.dir / "reports").mkdir(exist_ok=True)
         name = f"{int(time.time() - self.t0):06d}-{role}.txt"
         (self.dir / "reports" / name).write_text(out)
-        self.log(f"{role} done in {(time.time() - t) / 60:.1f} min", report=out[-600:])
+        used = ""
+        if self.proxy:
+            d = {k: self.proxy.usage[k] - before[k] for k in before}
+            used = (f", level {level} ({BUDGET_LEVELS[level]} tokens), {d['requests']} requests, "
+                    f"thinking {d['reasoning']}, output {d['completion']}")
+        self.log(f"{role} done in {(time.time() - t) / 60:.1f} min{used}", report=out[-600:])
         for f in Path(workdir).glob("referee_*"):
             f.unlink()  # the referee's scratch programs never enter the project
         return out
@@ -214,27 +362,94 @@ class Run:
                 h.update(f.read_bytes())
         return h.hexdigest()[:16]
 
+    def existing_code(self):
+        """True if the files to change already hold real code (more than a stub)."""
+        return any((self.work / f).exists() and len((self.work / f).read_text(errors="replace").strip().splitlines()) > 20
+                   for f in self.cfg["editable"])
+
+    def phase_plan(self):
+        """The planner reads the task and picks a profile. The script then applies a few fixed rules."""
+        name = self.forced_profile
+        reason = "given on the command line"
+        if not name:
+            files = [str(f.relative_to(self.work)) for f in sorted(self.work.rglob("*"))
+                     if f.is_file() and f.relative_to(self.work).parts[0] not in (".git", ".mihenk")]
+            existing = self.existing_code()
+            msg = (f"Task:\n{self.task_text()[:8000]}\n\n"
+                   f"Project files: {', '.join(files)}\n"
+                   f"Files to change: {', '.join(self.cfg['editable'])} "
+                   f"({'they already contain code' if existing else 'they are empty stubs'})\n"
+                   f"Test commands: {self.cfg['basic_test']}")
+            out = self.call("planner", self.work, msg, "planner")
+            m = re.search(r'\{[^{}]*"profile"[^{}]*\}', out)
+            try:
+                j = json.loads(m.group(0))
+                name, reason = j.get("profile"), j.get("reason", "")
+            except (AttributeError, ValueError):
+                name, reason = "agir", "planner gave no readable answer"
+        if name not in PROFILES:
+            name, reason = "agir", f"unknown profile {name!r}"
+        self.plan = {"profile": name, **PROFILES[name], "reason": reason}
+        if self.existing_code():
+            self.plan["solvers"] = 0      # existing code is changed in place
+        self.log(f"profile {name}: {reason}", plan=self.plan)
+
+    def task_text(self):
+        return self.question or (self.work / ".mihenk" / "task.md").read_text()
+
+    def phase_review(self):
+        """Profile inceleme: two independent reviewers answer, a merger checks their disagreements."""
+        q = self.task_text()
+        lvl = self.assess("reviewer", q, "review")
+        for name in ("a", "b"):
+            self.call("reviewer", self.work,
+                      f"Question:\n{q}\n\nWrite your answer to `.mihenk/review-{name}.md`.", f"reviewer {name}", level=lvl)
+        self.call("merger", self.work, f"Question:\n{q}", "merger", level=lvl)
+        ans = self.work / ".mihenk" / "answer.md"
+        if ans.exists():
+            shutil.copy(ans, self.dir / "answer.md")
+            self.log(f"answer written to {self.dir / 'answer.md'}")
+        else:
+            self.log("the merger wrote no answer")
+
     def phase_tester(self):
         f, m = self.cfg["tester_file"], self.cfg["model_file"]
         model_cmd = self.model_cmd()
-        message = (f"Write the test into `{f}` and the reference model into `{m}`.\n"
-                   f"The test is built and run against the solution with: {self.test_cmd(f)}\n"
-                   f"Prove it against your model with: {model_cmd}")
+        if self.existing_code():
+            # a change to existing code: test the requested behaviour, no full model of the whole module
+            message = (f"The code already exists. The task describes a change or a bug. Write a test into `{f}` that checks "
+                       f"exactly the behaviour the task asks for, plus the nearby behaviour that must not change. "
+                       f"For a bug, the test must reproduce it. No model file is needed for this job; take expected "
+                       f"values from the task and the interface, and keep every check within what the task requires.\n"
+                       f"The test is built and run with: {self.test_cmd(f)}")
+        else:
+            message = (f"Write the test into `{f}` and the reference model into `{m}`.\n"
+                       f"The test is built and run against the solution with: {self.test_cmd(f)}\n"
+                       f"Prove it against your model with: {model_cmd}")
         cache = self.cache_root / f"tester-{self.tester_key(message)}"
-        if self.use_cache and (cache / f).exists() and (cache / m).exists():
+        need_model = not self.existing_code()
+        if self.use_cache and (cache / f).exists() and ((cache / m).exists() or not need_model):
             shutil.copy(cache / f, self.work / f)
-            shutil.copy(cache / m, self.work / m)
+            if (cache / m).exists() and need_model:
+                shutil.copy(cache / m, self.work / m)
             self.log(f"tester reused from cache {cache.name} (same role file, task, model and job)")
         else:
-            self.call("tester", self.work, message, "tester")
-            if (self.work / f).exists() and (self.work / m).exists():
+            self.call("tester", self.work, message, "tester", level=self.assess("tester", message, "tester"))
+            if (self.work / f).exists() and ((self.work / m).exists() or not need_model):
                 cache.mkdir(parents=True, exist_ok=True)
                 shutil.copy(self.work / f, cache / f)
-                shutil.copy(self.work / m, cache / m)
+                if (self.work / m).exists():
+                    shutil.copy(self.work / m, cache / m)
         if not (self.work / f).exists():
             self.log("tester wrote no test file; continuing with the basic test only")
             return
-        self.check_model()
+        if need_model:
+            self.check_model()
+        else:
+            p_, t_, fails = self.score(self.work, [("tester", self.test_cmd(f))])
+            self.log(f"tester test on the current code: {p_}/{t_}, failing {[k for k, _ in fails][:8]}")
+            git(self.work, "add", "-A")
+            git(self.work, "commit", "-qm", "mihenk: tester")
         git(self.work, "add", "-A")
         git(self.work, "commit", "-qm", "mihenk: tester")
 
@@ -259,7 +474,7 @@ class Run:
                f"Basic test: {self.cfg['basic_test']}\n"
                f"Other tests you may run:\n{tests_txt}")
         results = []
-        for name in ("a", "b"):
+        for name in ("a", "b")[:max(1, int(self.plan.get("solvers", 2)))]:
             d = self.dir / f"sol_{name}"
             if d.exists():
                 shutil.rmtree(d)
@@ -272,7 +487,7 @@ class Run:
                         shutil.copy(cache / Path(f).name, d / f)
                 self.log(f"solver {name} reused from cache {cache.name}")
             else:
-                self.call("solver", d, msg, f"solver {name}")
+                self.call("solver", d, msg, f"solver {name}", level=self.assess("solver", msg, "solver"))
                 cache.mkdir(parents=True, exist_ok=True)
                 for f in files:
                     if (d / f).exists():
@@ -290,8 +505,9 @@ class Run:
         git(self.work, "add", "-A")
         git(self.work, "commit", "-qm", f"mihenk: solver {best[1]} ({best[0]})")
         self.log(f"kept solver {best[1]}", scores={n: p for p, n, _ in results})
-        self.diff_solutions()
-        self.check_shared_failures()
+        if len(results) == 2:
+            self.diff_solutions()
+            self.check_shared_failures()
 
     def model_cmd(self):
         """The test command with the editable source replaced by the tester's model."""
@@ -379,22 +595,21 @@ class Run:
     def fix(self, key, text, tests_txt):
         n = self.attempts.get(key, 0)
         design = self.work / ".mihenk" / "design-change.md"
-        if n == 2:
+        if n == 2 and self.plan.get("architect", True):
             self.call("architect", self.work,
                       f"This bug resisted two fix attempts.\n{text}\n\n"
                       f"Handoff notes are in .mihenk/handoff.md if present. All test commands:\n{tests_txt}",
-                      f"architect {key}")
+                      f"architect {key}", level=max(3, self.level.get(key, 1)))
         if n >= 4:
             self.stuck.add(key)
             self.log(f"giving up on {key}")
             return
         extra = " Apply the design change in .mihenk/design-change.md." if design.exists() and n >= 2 else ""
         before, total, _ = self.score(self.work)
-        report = self.call("worker", self.work,
-                           f"Fix this bug.{extra}\n{text}\n\n"
-                           f"Finish criterion: the failure above no longer appears.\n"
-                           f"Also run every test command, nothing else may break:\n{tests_txt}",
-                           f"worker {key} #{n + 1}")
+        job = (f"Fix this bug.{extra}\n{text}\n\n"
+               f"Finish criterion: the failure above no longer appears.\n"
+               f"Also run every test command, nothing else may break:\n{tests_txt}")
+        report = self.call("worker", self.work, job, f"worker {key} #{n + 1}", level=self.assess("worker", job, key))
         self.attempts[key] = n + 1
         # tests are not the worker's to change
         if git(self.work, "status", "--porcelain", *self.protected()).strip():
@@ -413,6 +628,7 @@ class Run:
         else:
             git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
             self.log(f"reverted: {before} -> {after}")
+            self.raise_level(key)
         if re.search(r"contradict|not required by the spec|specification does not", report, re.I) \
                 and key not in self.validated and not self.validate(key, text):
             self.attempts.pop(key, None)
@@ -453,6 +669,9 @@ class Run:
                 tests_txt = "\n".join(f"- {c}" for _, c in self.collect_tests(self.work))
                 self.fix(*fails[0], tests_txt)
                 continue
+            if breaker_round > self.plan.get("breaker_rounds", 6):
+                self.log("done: all tests pass and the profile's breaker rounds are used up")
+                return
             if clean_rounds >= 2:
                 self.log("done: all tests pass and two breaker rounds found nothing")
                 return
@@ -465,8 +684,14 @@ class Run:
 
     def main(self):
         self.setup()
-        self.phase_tester()
-        self.phase_solvers()
+        self.phase_plan()
+        if self.plan["profile"] == "inceleme":
+            self.phase_review()
+            return
+        if self.plan.get("tester", True):
+            self.phase_tester()
+        if int(self.plan.get("solvers", 2)) > 0:
+            self.phase_solvers()
         self.loop()
         p, t, fails = self.score(self.work)
         self.external_score(self.work, "final")
@@ -487,6 +712,9 @@ def main():
     r.add_argument("--run-dir")
     r.add_argument("--minutes", type=float, default=240)
     r.add_argument("--sandbox", action="store_true", help="run every role inside bubblewrap, seeing only its own directory")
+    r.add_argument("--profile", choices=sorted(PROFILES), help="use this profile instead of asking the planner")
+    r.add_argument("--question", help="for the inceleme profile: the question (instead of the task file)")
+    r.add_argument("--no-budget", action="store_true", help="no thinking budget (no proxy)")
     r.add_argument("--no-cache", action="store_true", help="always run the tester, even if a cached result matches")
     r.add_argument("--score-cmd", help="external scorer, run outside the sandbox after each accepted change; {dir} is replaced")
     args = ap.parse_args()
