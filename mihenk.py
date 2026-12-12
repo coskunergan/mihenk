@@ -555,8 +555,8 @@ class Run:
             (p.name for p in self.work.glob(self.cfg["breaker_glob"]) if p.stem == test), test)
         report = self.call("referee", self.work,
                            f"Test file: {file}\nFailing check:\n{text}", f"referee {key}")
-        iw, ir = report.find("TEST_WRONG"), report.find("TEST_RIGHT")
-        wrong = iw != -1 and (ir == -1 or iw < ir)
+        m = re.search(r"^\W*(TEST_WRONG|TEST_RIGHT)\W*$", report, re.M)
+        wrong = bool(m) and m.group(1) == "TEST_WRONG"
         self.log(f"referee {key}: {'test wrong' if wrong else 'test right'}")
         if not wrong:
             return True
@@ -603,14 +603,12 @@ class Run:
         shutil.rmtree(box, ignore_errors=True)
         shutil.copytree(self.work, box, ignore=shutil.ignore_patterns(".git"))
         for n in ("a", "b"):
-            (box / f"cand_{n}").mkdir()
-            for f in self.cfg["editable"]:
-                shutil.copy(self.dir / f"sol_{n}" / f, box / f"cand_{n}" / Path(f).name)
-        build = {n: self.test_cmd(probe).replace(self.cfg["editable"][0], f"cand_{n}/{Path(self.cfg['editable'][0]).name}", 1)
-                 for n in ("a", "b")}
+            shutil.copytree(self.dir / f"sol_{n}", box / f"cand_{n}", ignore=shutil.ignore_patterns(".git", ".mihenk"))
+        build = {n: f"cd cand_{n} && cp ../{probe} . && {self.test_cmd(probe)}" for n in ("a", "b")}
         self.call("distinguisher", box,
-                  f"Solutions: cand_a/{Path(self.cfg['editable'][0]).name} and cand_b/{Path(self.cfg['editable'][0]).name}. "
-                  f"Name your probe `{probe}`.\nBuild and run it against A: {build['a']}\nAgainst B: {build['b']}",
+                  f"Solutions: cand_a/ and cand_b/ (full project copies; the files that differ: "
+                  f"{', '.join(self.cfg['editable'])}). Write your probe as `{probe}` in the current directory.\n"
+                  f"Build and run it against A: {build['a']}\nAgainst B: {build['b']}",
                   "distinguisher")
         if not (box / probe).exists():
             self.log("distinguisher wrote no probe")
@@ -637,7 +635,8 @@ class Run:
                             f"Output of A up to there:\n" + "\n".join(outs["a"][max(0, i - 15):i + 1]),
                             "arbiter")
         (self.work / probe).unlink(missing_ok=True)
-        first = (verdict.strip().split() or ["OPEN"])[0].strip("`*").upper()
+        m = re.search(r"^\W*(A|B|NEITHER|OPEN)\W*$", verdict, re.M)
+        first = m.group(1) if m else "OPEN"
         self.log(f"distinguisher: outputs differ at line {i + 1} (A: {x[:60]} | B: {y[:60]}); arbiter says {first}")
         wrong = {"A": "b", "B": "a", "NEITHER": "both"}.get(first)
         if wrong in (kept, "both"):
@@ -731,7 +730,8 @@ class Run:
         start = git(self.work, "rev-list", "--max-parents=0", "HEAD").strip()
         diff = git(self.work, "diff", start, "HEAD", "--", *self.cfg["editable"])[:12000]
         out = self.call("checker", self.work, f"The change (diff from the start of this run):\n{diff}", "goal check")
-        first = (out.strip().split() or ["DONE"])[0].strip("`*").upper()
+        m = re.search(r"^\W*(DONE|MISSING)\W*$", out, re.M)
+        first = m.group(1) if m else "DONE"
         self.log(f"goal check: {first}")
         if first == "MISSING":
             self.extra_bugs.append(("goal", f"A goal check found the task not fully done:\n{out[:1500]}"))
