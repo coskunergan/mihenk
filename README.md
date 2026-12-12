@@ -28,7 +28,7 @@ The loop is run by the script, not by an LLM manager. It commits a change only i
 | `review` | explain or analyse code; nothing is changed | two reviewers, merger |
 | `single` | baseline: the plain single agent in the same harness, to measure what the harness adds | one solver |
 
-**Thinking budgets.** A small proxy between OpenCode and the model server adds a thinking budget (`reasoning.max_tokens`) to every request and counts the tokens each role uses. Levels are 2k, 4k, 8k, 16k and 32k tokens. A short assessor call rates each new job; a job that fails is retried one level higher. On one hard design question, an unbounded answer took 145 s and a 1000-token budget 14 s.
+**Thinking budgets.** A small proxy between OpenCode and the model server adds a thinking budget (`reasoning.max_tokens`) to every request and counts the tokens each role uses. Levels are 2k, 4k, 8k, 16k and 32k tokens. A short assessor call rates each new job; a job that fails is retried one level higher. On one hard design question, an unbounded answer took 145 s and a 1000-token budget 14 s. The parallel server (2 x 192K, the same cache as 3 x 128K) keeps single-request speed and gives about 1.7-1.8x the total throughput with two requests.
 
 | Role | File | Job |
 |---|---|---|

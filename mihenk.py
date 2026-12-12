@@ -171,10 +171,10 @@ class Run:
         self.cfg.setdefault("task", "TASK.md")
         # Roles that run one at a time use the full-context model (256K): in the first heavy run the worker,
         # architect and breaker reached 106-113K of a 128K window. Only roles that run at the same time use the
-        # parallel model (3 requests x 128K); the solvers reached at most 86K there.
+        # parallel model (2 requests x 192K); the solvers reached at most 86K there.
         self.cfg.setdefault("model", "masaustu/qwen4#low")
         self.cfg.setdefault("model_parallel", "masaustu/qwen4-par#low")
-        self.cfg.setdefault("parallel", 3)   # requests the parallel model takes at once
+        self.cfg.setdefault("parallel", 2)   # requests the parallel model takes at once (qwen4-par: 2 x 192K)
         self.cfg.setdefault("tester_file", "test_mihenk.c")
         self.cfg.setdefault("model_file", "model_mihenk.c")
         self.cfg.setdefault("breaker_glob", "breaker_*.c")
