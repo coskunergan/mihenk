@@ -278,17 +278,26 @@ class Run:
             (dest / f.name).write_text(text)
 
     def parallel(self, jobs):
-        """Run jobs at the same time, one slot each. jobs: list of (function, kwargs); each function takes slot=."""
+        """Run jobs at the same time, at most one per slot. When a job finishes, its slot takes the next job,
+        so a slot that finishes early is not left idle. jobs: list of (function, kwargs); each takes slot=."""
         if len(self.homes) < 2 or len(jobs) < 2:
             return [fn(slot=0, **kw) for fn, kw in jobs]
         self.in_parallel = True
         results = [None] * len(jobs)
-        threads = []
-        for n, (fn, kw) in enumerate(jobs):
-            def run(n=n, fn=fn, kw=kw):
-                results[n] = fn(slot=n % len(self.homes), **kw)
-            threads.append(threading.Thread(target=run))
-            threads[-1].start()
+        queue = list(enumerate(jobs))
+        qlock = threading.Lock()
+
+        def worker(slot):
+            while True:
+                with qlock:
+                    if not queue:
+                        return
+                    n, (fn, kw) = queue.pop(0)
+                results[n] = fn(slot=slot, **kw)
+
+        threads = [threading.Thread(target=worker, args=(s,)) for s in range(min(len(self.homes), len(jobs)))]
+        for th in threads:
+            th.start()
         for th in threads:
             th.join()
         self.in_parallel = False
