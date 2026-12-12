@@ -35,7 +35,7 @@ from pathlib import Path
 
 ROLE_TIMEOUT = {"tester": 45, "solver": 30, "worker": 25, "breaker": 25, "architect": 20, "referee": 15,
                 "assessor": 3, "planner": 3, "reviewer": 20, "merger": 20, "distinguisher": 20, "arbiter": 10,
-                "checker": 10, "reporter": 10, "coder": 120}  # minutes
+                "checker": 10, "reporter": 10, "coder": 120, "modeler": 25}  # minutes
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 PASSED = re.compile(r"PASSED\s+(\d+)\s*/\s*(\d+)")
 FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
@@ -46,7 +46,7 @@ FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
 BUDGET_LEVELS = [2000, 4000, 8000, 16000, 32000]
 ROLE_START = {"tester": 2, "solver": 2, "worker": 2, "breaker": 1, "architect": 3, "referee": 1, "assessor": 0,
               "planner": 0, "distinguisher": 2, "arbiter": 1, "checker": 1, "reviewer": 1, "merger": 1,
-              "reporter": 0, "coder": 2}
+              "reporter": 0, "coder": 2, "modeler": 2}
 # Roles that write code never go below this level: on Qwen4 a 4k thinking budget was measured too short for coding.
 # A job's total thinking across all its requests is capped at JOB_FACTOR x its per-request budget. After that every
 # request of the job gets FLOOR_BUDGET, so the role stops deliberating and writes, runs and tests instead.
@@ -57,7 +57,7 @@ ROLE_MIN = {"tester": 2, "solver": 2, "worker": 1, "distinguisher": 1}
 # Roles that only read and explain never go above this level (a review question took 20 minutes at level 3).
 ROLE_MAX = {"reviewer": 2, "merger": 2, "reporter": 1, "checker": 2,
             # level 4 is only for the architect: with heavy's +1 every worker and solver ran at 32k per request
-            "worker": 3, "solver": 3, "tester": 3, "coder": 3, "breaker": 3, "distinguisher": 3, "referee": 2, "arbiter": 2}
+            "worker": 3, "solver": 3, "tester": 3, "coder": 3, "modeler": 3, "breaker": 3, "distinguisher": 3, "referee": 2, "arbiter": 2}
 # Profiles: which roles a job uses, the most breaker rounds, and a shift added to every assessed thinking level.
 PROFILES = {
     "heavy":     {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1},
@@ -178,6 +178,7 @@ class Run:
         self.cfg.setdefault("tester_file", "test_mihenk.c")
         self.cfg.setdefault("model_file", "model_mihenk.c")
         self.cfg.setdefault("harness_file", "harness_mihenk.h")   # the tester's reusable harness, shared with breakers
+        self.cfg.setdefault("model2_file", "model2_mihenk.c")    # the modeler's independent model
         self.cfg.setdefault("breaker_glob", "breaker_*.c")
         self.cfg.setdefault("test_timeout", 120)
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -762,6 +763,108 @@ class Run:
         (self.work / self.cfg["model_file"]).unlink(missing_ok=True)
         return ok
 
+    # ---------- independent model ----------
+    def prepare_modeler(self):
+        d = self.dir / "modeler"
+        if d.exists():
+            shutil.rmtree(d)
+        shutil.copytree(self.work, d)   # made before the tester writes: the modeler never sees its files
+        return d
+
+    def run_modeler(self, slot=0):
+        """An independent reference model of the specification, cached like the tester's output."""
+        d = self.dir / "modeler"
+        m2 = self.cfg["model2_file"]
+        ed = self.cfg["editable"][0]
+        msg = (f"Write your model into `{m2}`. It implements the same interface as `{ed}`. To check that it builds, "
+               f"copy it over `{ed}` in this directory and run: {self.cfg['basic_test']}")
+        cache = self.cache_root / f"modeler-{self.role_key('mihenk-modeler.md', msg)}"
+        if self.use_cache and (cache / m2).exists():
+            shutil.copy(cache / m2, d / m2)
+            self.log(f"modeler reused from cache {cache.name}")
+        else:
+            self.call("modeler", d, msg, "modeler", level=ROLE_START["modeler"], slot=slot)
+            if self.model2_builds(d):
+                cache.mkdir(parents=True, exist_ok=True)
+                shutil.copy(d / m2, cache / m2)
+        if (d / m2).exists():
+            (self.dir / "private").mkdir(exist_ok=True)
+            shutil.copy(d / m2, self.dir / "private" / m2)
+
+    def model2_builds(self, d):
+        m2, ed = d / self.cfg["model2_file"], self.cfg["editable"][0]
+        if not m2.exists():
+            return False
+        box = self.dir / "model2_check"
+        shutil.rmtree(box, ignore_errors=True)
+        shutil.copytree(d, box, ignore=shutil.ignore_patterns(".git"))
+        shutil.copy(m2, box / ed)
+        try:
+            r = subprocess.run(self.cfg["basic_test"], shell=True, cwd=box, capture_output=True, text=True,
+                               timeout=self.cfg["test_timeout"])
+            return r.returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+    def role_key(self, role_file, message):
+        """Cache key of a role that reads only the specification: role file, job, model, project files."""
+        h = hashlib.sha256()
+        h.update((self.agents / role_file).read_bytes())
+        h.update(message.encode())
+        h.update(self.weights_id().encode())
+        for f in sorted(self.project.rglob("*")):
+            if f.is_file() and f.name != "mihenk.json":
+                h.update(str(f.relative_to(self.project)).encode())
+                h.update(f.read_bytes())
+        return h.hexdigest()[:16]
+
+    def cross_check(self, limit=8):
+        """The tester's test against the modeler's independent model. A check that the tester's own model
+        passes but the independent model fails is a place where the two read the specification differently;
+        two referees decide which reading is right."""
+        m2 = self.dir / "private" / self.cfg["model2_file"]
+        tf = self.work / self.cfg["tester_file"]
+        if not (m2.exists() and tf.exists()):
+            self.log("cross-check skipped: no independent model or no test")
+            return
+        name = self.cfg["model2_file"]
+        shutil.copy(m2, self.work / name)
+        cmd = self.test_cmd(self.cfg["tester_file"]).replace(self.cfg["editable"][0], name, 1)
+        try:
+            r = subprocess.run(cmd, shell=True, cwd=self.work, capture_output=True, text=True,
+                               timeout=self.cfg["test_timeout"])
+            out = r.stdout + r.stderr
+        except subprocess.TimeoutExpired:
+            out = "timeout"
+        (self.work / name).unlink(missing_ok=True)
+        if not PASSED.search(out) and not FAILED.search(out):
+            self.log("cross-check: the test does not build or run with the independent model; skipped")
+            return
+        fails, seen = [], set()
+        for rule, rest in FAILED.findall(out):
+            k = f"tester:{rule}"
+            if k not in seen:
+                seen.add(k)
+                fails.append((k, f"$ {cmd}\nFAILED: {rule}{rest}"))
+        self.log(f"cross-check: {len(fails)} rule(s) fail on the independent model", keys=[k for k, _ in fails])
+        note = ("This check passes on the tester's own model but FAILS on a second model of the specification "
+                "written independently. The two models read the specification differently here; decide which "
+                "reading the specification requires.")
+        for key, text in fails[:limit]:
+            if self.minutes_left() < 30:
+                break
+            self.validated.add(key)
+            result, report = self.judge(key, text, self.cfg["tester_file"], note)
+            if result == "right":
+                continue
+            if result == "wrong" and self.tester_fix(key, text, self.cfg["tester_file"], report):
+                continue
+            self.disputed.add(key)
+            self.log(f"{key}: excluded from the gate after the cross-check ({result})")
+        for k, _ in fails[limit:]:
+            self.disputed.add(k)
+            self.log(f"{k}: excluded from the gate (cross-check limit reached)")
+
     def hide_model(self):
         """The model leaves the project, so that no solver can copy it."""
         m = self.work / self.cfg["model_file"]
@@ -769,45 +872,65 @@ class Run:
         private.mkdir(exist_ok=True)
         shutil.move(str(m), private / m.name)
 
+    def judge(self, key, text, file, note=""):
+        """Two independent referees. 'right' or 'wrong' when they agree, 'split' when they do not:
+        one referee judged the same check right in one run and wrong in another."""
+        msg = f"Test file: {file}\nFailing check:\n{text}" + (f"\n\n{note}" if note else "")
+        outs = self.parallel([(self.call, {"role": "referee", "workdir": self.work, "message": msg,
+                                           "title": f"referee {key} ({n})"}) for n in ("1", "2")])
+        verdicts = []
+        for out in outs:
+            m = re.search(r"^\W*(TEST_WRONG|TEST_RIGHT)\W*$", out or "", re.M)
+            verdicts.append(m.group(1) if m else "NONE")
+        result = ("wrong" if verdicts == ["TEST_WRONG"] * 2 else
+                  "right" if verdicts == ["TEST_RIGHT"] * 2 else "split")
+        self.log(f"referees on {key}: {verdicts[0]} / {verdicts[1]} -> {result}")
+        report = next((o for o, v in zip(outs, verdicts) if v == "TEST_WRONG"), outs[0] or "")
+        return result, report
+
+    def tester_fix(self, key, text, file, report):
+        """The tester fixes one check; the fix must still pass on its own model, otherwise it is undone."""
+        self.call("tester", self.work,
+                  f"Referees checked your test against the specification and found this check wrong:\n{text}\n\n"
+                  f"Referee:\n{report[:1500]}\n\nFix only this check in `{file}` so that it enforces exactly "
+                  f"what the specification requires. Keep everything else.", f"tester fix {key}")
+        git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
+        if not self.recheck_model():
+            git(self.work, "checkout", "-q", "HEAD", "--", *[x for x in (file, self.cfg["harness_file"])
+                                                            if (self.work / x).exists()])
+            self.log(f"the tester's fix of {key} broke the test on its own model; fix undone")
+            return False
+        self.stage()
+        git(self.work, "commit", "-qm", f"mihenk: tester fix {key}")
+        return True
+
     def validate(self, key, text):
-        """Ask the referee whether a failing check follows the specification.
-        Returns True if the test is right. A wrong tester check goes back to the tester once;
-        a wrong breaker test is removed."""
+        """Is a failing check right? Two referees must agree. A wrong tester check goes back to the tester;
+        a wrong breaker test is removed; a split verdict excludes the check from the gate."""
         if key in self.validated:
             return key not in self.disputed
         self.validated.add(key)
         test = key.split(":")[0]
         file = self.cfg["tester_file"] if test == "tester" else next(
             (p.name for p in self.work.glob(self.cfg["breaker_glob"]) if p.stem == test), test)
-        report = self.call("referee", self.work,
-                           f"Test file: {file}\nFailing check:\n{text}", f"referee {key}")
-        m = re.search(r"^\W*(TEST_WRONG|TEST_RIGHT)\W*$", report, re.M)
-        wrong = bool(m) and m.group(1) == "TEST_WRONG"
-        self.log(f"referee {key}: {'test wrong' if wrong else 'test right'}")
-        if not wrong:
+        result, report = self.judge(key, text, file)
+        if result == "right":
             return True
+        if result == "split":
+            self.disputed.add(key if test == "tester" else test)
+            self.log(f"{key}: the referees disagree; excluded from the gate")
+            return False
         if test == "tester":
-            self.call("tester", self.work,
-                      f"A referee checked your test against the specification and found this check wrong:\n{text}\n\n"
-                      f"Referee:\n{report[:1500]}\n\nFix only this check in `{file}` so that it enforces exactly "
-                      f"what the specification requires. Keep everything else.", f"tester fix {key}")
-            git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
-            if not self.recheck_model():
-                git(self.work, "checkout", "-q", "HEAD", "--", *[x for x in (file, self.cfg["harness_file"])
-                                                                if (self.work / x).exists()])
+            if not self.tester_fix(key, text, file, report):
                 self.disputed.add(key)
-                self.log(f"the tester's fix of {key} broke the test on its own model; fix undone, check excluded")
                 return False
-            self.stage()
-            git(self.work, "commit", "-qm", f"mihenk: tester fix {key}")
             dirs = [d for d in (self.dir / "sol_a", self.dir / "sol_b") if d.exists()] or [self.work]
             for d in dirs:
                 if d != self.work:
-                    shutil.copy(self.work / file, d / file)    # judge with the fixed test
-            still = all(key in {k for k, _ in self.score(d)[2]} for d in dirs)
-            if still:
+                    self.copy_tests_to(d)    # judge with the fixed test
+            if all(key in {k for k, _ in self.score(d)[2]} for d in dirs):
                 self.disputed.add(key)
-                self.log(f"{key} still fails both solutions after the tester fix; excluded from the gate")
+                self.log(f"{key} still fails after the tester fix; excluded from the gate")
         else:
             git(self.work, "rm", "-q", "-f", file)
             git(self.work, "commit", "-qm", f"mihenk: remove wrong breaker test {file}")
@@ -1052,12 +1175,23 @@ class Run:
             names = self.prepare_solvers()
             msg = self.solver_message()
             lvl_s = self.assess("solver", msg, "solver")
-            jobs = [(self.phase_tester, {})] + [(self.run_solver, {"name": n, "msg": msg, "level": lvl_s}) for n in names]
-            self.log(f"tester and {len(names)} solver(s) run at the same time")
+            new_code = not self.existing_code()
+            if new_code:
+                self.prepare_modeler()
+            jobs = ([(self.phase_tester, {})] + ([(self.run_modeler, {})] if new_code else [])
+                    + [(self.run_solver, {"name": n, "msg": msg, "level": lvl_s}) for n in names])
+            self.log(f"tester{', modeler' if new_code else ''} and {len(names)} solver(s) run at the same time")
             self.parallel(jobs)
+            if new_code:
+                self.cross_check()
             self.phase_solvers(names=names, msg=msg)
         else:
-            if tester:
+            if tester and not self.existing_code():
+                self.prepare_modeler()
+                self.phase_tester()
+                self.run_modeler()
+                self.cross_check()
+            elif tester:
                 self.phase_tester()
             if solvers:
                 self.phase_solvers()

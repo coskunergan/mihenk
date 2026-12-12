@@ -25,7 +25,7 @@ def make_run(tmp, profile="heavy", **cfg_extra):
     (proj / "basic.sh").write_text("exit 0\n")
     cfg = {"task": "TASK.md", "editable": ["sol.sh"], "basic_test": "sh basic.sh",
            "test_template": "sh {file}", "tester_file": "test_mihenk.sh", "model_file": "model_mihenk.sh",
-           "harness_file": "harness_mihenk.sh", "breaker_glob": "breaker_*.sh", "test_timeout": 20, "parallel": 2}
+           "harness_file": "harness_mihenk.sh", "model2_file": "model2_mihenk.sh", "breaker_glob": "breaker_*.sh", "test_timeout": 20, "parallel": 2}
     cfg.update(cfg_extra)
     (proj / "mihenk.json").write_text(json.dumps(cfg))
     args = types.SimpleNamespace(project=str(proj), config=None, run_dir=str(Path(tmp) / "run"), minutes=0,
@@ -243,6 +243,71 @@ class LoopTests(unittest.TestCase):
             r.fix = lambda *a, **k: setattr(r, "worker_calls", r.worker_calls + 1)
             r.loop()
             self.assertEqual(r.worker_calls, 3)
+
+
+class CrossCheckTests(unittest.TestCase):
+    """The tester's test against an independent model: a shared misreading must not pass unnoticed."""
+
+    def setup_models(self, r, test_body, own_ok=True):
+        (r.work / "test_mihenk.sh").write_text(test_body)
+        (r.dir / "private").mkdir(exist_ok=True)
+        (r.dir / "private" / "model_mihenk.sh").write_text("MODEL=own\n")
+        (r.dir / "private" / "model2_mihenk.sh").write_text("MODEL=independent\n")
+        mihenk.git(r.work, "add", "-A")
+        mihenk.git(r.work, "commit", "-qm", "tester")
+
+    # the test reads which model it runs against from the first file on its command line
+    TEST = ("case \"$0\" in *) ;; esac\n"
+            "if grep -q independent model2_mihenk.sh 2>/dev/null; then echo 'FAILED: R16 x'; echo 'PASSED 9/10'; exit 1; fi\n"
+            "echo 'PASSED 10/10'\n")
+
+    def referees(self, r, verdicts):
+        outs = iter(verdicts)
+        r.call = Fake(r, {})
+        r.call.actions["referee_out"] = None
+
+        def call(role, workdir, message, title, level=None, slot=0):
+            r.call.calls.append(role)
+            return next(outs) if role == "referee" else ""
+        r.call = call
+        r.call.calls = []
+        return r.call
+
+    def test_both_referees_say_right_keeps_the_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            self.setup_models(r, self.TEST)
+            calls = self.referees(r, ["TEST_RIGHT", "TEST_RIGHT"])
+            r.cross_check()
+            self.assertNotIn("tester:R16", r.disputed)
+            self.assertEqual(calls.calls.count("referee"), 2)
+
+    def test_split_referees_exclude_the_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            self.setup_models(r, self.TEST)
+            self.referees(r, ["TEST_RIGHT", "TEST_WRONG"])
+            r.cross_check()
+            self.assertIn("tester:R16", r.disputed)
+
+    def test_both_wrong_sends_the_check_back_to_the_tester(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            self.setup_models(r, self.TEST)
+            self.referees(r, ["TEST_WRONG", "TEST_WRONG"])
+            fixed = []
+            r.tester_fix = lambda key, text, file, report: fixed.append(key) or True
+            r.cross_check()
+            self.assertEqual(fixed, ["tester:R16"])
+            self.assertNotIn("tester:R16", r.disputed)
+
+    def test_no_difference_no_referee(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            self.setup_models(r, "echo 'PASSED 10/10'\n")
+            calls = self.referees(r, [])
+            r.cross_check()
+            self.assertEqual(calls.calls, [])
 
 
 if __name__ == "__main__":
