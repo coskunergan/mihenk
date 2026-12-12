@@ -172,6 +172,18 @@ class SolverChoiceTests(unittest.TestCase):
             self.assertIn("R18", (r.work / "sol.sh").read_text(), "with R18 excluded, a has fewer failing rules")
 
 
+class CacheKeyTests(unittest.TestCase):
+    def test_solver_key_does_not_depend_on_the_tester_running_meanwhile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            d = r.dir / "sol_a"
+            shutil.copytree(r.work, d)
+            k1 = r.solver_key("msg", "a", base=d)
+            (r.work / "test_mihenk.sh").write_text("new test\n")      # the tester writes meanwhile
+            (r.work / "harness_mihenk.sh").write_text("harness\n")
+            self.assertEqual(k1, r.solver_key("msg", "a", base=d))
+
+
 class FixTests(unittest.TestCase):
     def test_a_fix_that_crashes_the_code_is_reverted(self):
         with tempfile.TemporaryDirectory() as tmp:

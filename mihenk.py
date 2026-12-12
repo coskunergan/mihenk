@@ -610,7 +610,7 @@ class Run:
         git(self.work, "add", "-A", "--", *[x for x in (f, self.cfg["harness_file"]) if (self.work / x).exists()])
         git(self.work, "commit", "-qm", "mihenk: tester")
 
-    def solver_key(self, message, slot):
+    def solver_key(self, message, slot, base=None):
         """A solver's output depends on its role file, the job message, the model, the project files,
         the tester's test and its slot (a or b: two independent runs)."""
         h = hashlib.sha256()
@@ -618,9 +618,14 @@ class Run:
         h.update(message.encode())
         h.update(self.weights_id().encode())
         h.update(slot.encode())
-        for f in sorted(self.work.rglob("*")):
-            rel = f.relative_to(self.work)
-            if f.is_file() and rel.parts[0] not in (".git", ".mihenk") and str(rel) not in self.cfg["editable"]:
+        # hash the solver's own copy, made before the tester wrote: the shared workspace changes while the
+        # tester runs at the same time, which made the key depend on timing
+        base = base or self.work
+        skip = {self.cfg["tester_file"], self.cfg["harness_file"], self.cfg["model_file"]}
+        for f in sorted(base.rglob("*")):
+            rel = f.relative_to(base)
+            if (f.is_file() and rel.parts[0] not in (".git", ".mihenk") and str(rel) not in self.cfg["editable"]
+                    and str(rel) not in skip):
                 h.update(str(rel).encode())
                 h.update(f.read_bytes())
         return h.hexdigest()[:16]
@@ -643,7 +648,7 @@ class Run:
 
     def run_solver(self, name, msg, level, slot=0):
         d = self.dir / f"sol_{name}"
-        cache = self.cache_root / f"solver-{self.solver_key(msg, name)}"
+        cache = self.cache_root / f"solver-{self.solver_key(msg, name, base=d)}"
         files = list(self.cfg["editable"]) + [".mihenk/solution-notes.md"]
         if self.use_cache and all((cache / Path(f).name).exists() for f in self.cfg["editable"]):
             for f in files:
