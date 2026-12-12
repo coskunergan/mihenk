@@ -87,7 +87,8 @@ Results so far. One run each, Qwen4-35B-A3B at 4 bit, local, single prompt, isol
 | Single agent, effort default | 34 / 38 | 62 min |
 | GVS v1 (paper-style scaffold) | 28 / 38 | 89 min |
 | GVS v2 (previous agents), effort low | 20 / 38 (stopped) | 306 min |
-| **Mihenk, profile heavy** (thinking budgets, parallel tester and solvers) | **35 / 38** | 120 min (time limit) |
+| Mihenk, profile single (the plain coder alone, same thinking budgets, 256K) | 27 / 38 | 17 min |
+| **Mihenk, profile heavy** (thinking budgets, parallel tester and solvers, 128K) | **35 / 38** | 120 min (time limit) |
 
 Small end-to-end tests of the current Mihenk (known answers, Qwen4 4-bit with thinking budgets):
 
@@ -97,7 +98,7 @@ Small end-to-end tests of the current Mihenk (known answers, Qwen4 4-bit with th
 | explain how `kv_commit` survives a power cut | review | correct, cited answer in Turkish; the merger corrected errors of both reviewers | 20 min |
 | tell the reference solution from a GC bug the tester's test missed | distinguisher + arbiter | found the difference, arbiter chose the reference | 8 min |
 
-The heavy run went 23 → 26 → 32 → 35 over its fix rounds; the breaker then found one more real violation that was still open at the time limit. It is a single run and took about twice as long as the best single-agent run, so it shows the method can add points, not by how much on average. A single-agent baseline under the same thinking budgets is still to be run.
+The heavy run went 23 → 26 → 32 → 35 over its fix rounds; the breaker then found one more real violation that was still open at the time limit. It is a single run and took about twice as long as the best single-agent run, so it shows the method can add points, not by how much on average. Under the same thinking budgets the plain coder alone (profile single) reached 27/38 in 17 minutes; it missed every power-cut test, which its own tests did not try. So the heavy profile added 8 points over the baseline, at about seven times the time.
 
 The earlier multi-agent runs (GVS v1, v2) scored **below** the single agent. Mihenk's planned changes are a response to that (see the plan).
 
