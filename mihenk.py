@@ -177,6 +177,7 @@ class Run:
         self.cfg.setdefault("parallel", 2)   # requests the parallel model takes at once (qwen4-par: 2 x 192K)
         self.cfg.setdefault("tester_file", "test_mihenk.c")
         self.cfg.setdefault("model_file", "model_mihenk.c")
+        self.cfg.setdefault("harness_file", "harness_mihenk.h")   # the tester's reusable harness, shared with breakers
         self.cfg.setdefault("breaker_glob", "breaker_*.c")
         self.cfg.setdefault("test_timeout", 120)
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -531,15 +532,20 @@ class Run:
                        f"values from the task and the interface, and keep every check within what the task requires.\n"
                        f"The test is built and run with: {self.test_cmd(f)}")
         else:
-            message = (f"Write the test into `{f}` and the reference model into `{m}`.\n"
+            message = (f"Write the test into `{f}`, the harness into `{self.cfg['harness_file']}` (the test includes it) "
+                       f"and the reference model into `{m}`. Write the coverage map to `.mihenk/coverage.md`.\n"
                        f"The test is built and run against the solution with: {self.test_cmd(f)}\n"
                        f"Prove it against your model with: {model_cmd}")
         cache = self.cache_root / f"tester-{self.tester_key(message)}"
         need_model = not self.existing_code()
+        extras = [self.cfg["harness_file"], ".mihenk/coverage.md"]
         if self.use_cache and (cache / f).exists() and ((cache / m).exists() or not need_model):
             shutil.copy(cache / f, self.work / f)
             if (cache / m).exists() and need_model:
                 shutil.copy(cache / m, self.work / m)
+            for e in extras:
+                if (cache / Path(e).name).exists():
+                    shutil.copy(cache / Path(e).name, self.work / e)
             self.log(f"tester reused from cache {cache.name} (same role file, task, model and job)")
         else:
             self.call("tester", self.work, message, "tester",
@@ -550,6 +556,9 @@ class Run:
                 shutil.copy(self.work / f, cache / f)
                 if (self.work / m).exists():
                     shutil.copy(self.work / m, cache / m)
+                for e in extras:
+                    if (self.work / e).exists():
+                        shutil.copy(self.work / e, cache / Path(e).name)
         if not (self.work / f).exists():
             self.log("tester wrote no test file; continuing with the basic test only")
             return
@@ -558,7 +567,7 @@ class Run:
         else:
             p_, t_, fails = self.score(self.work, [("tester", self.test_cmd(f))])
             self.log(f"tester test on the current code: {p_}/{t_}, failing {[k for k, _ in fails][:8]}")
-        git(self.work, "add", "-A", "--", f)
+        git(self.work, "add", "-A", "--", *[x for x in (f, self.cfg["harness_file"]) if (self.work / x).exists()])
         git(self.work, "commit", "-qm", "mihenk: tester")
 
     def solver_key(self, message, slot):
@@ -628,6 +637,9 @@ class Run:
             d = self.dir / f"sol_{name}"
             if tf.exists():
                 shutil.copy(tf, d / tf.name)   # every solution is judged by the same tests
+                hf = self.work / self.cfg["harness_file"]
+                if hf.exists():
+                    shutil.copy(hf, d / hf.name)
             p, t_, _ = self.score(d)
             failing = t_ - p
             self.log(f"solver {name}: {p}/{t_} ({failing} failing checks)")
@@ -720,7 +732,7 @@ class Run:
     def check_shared_failures(self, limit=6):
         """A check that BOTH independent solutions fail may be a wrong test. Let the referee look first."""
         for d in ("sol_a", "sol_b"):
-            for f in [self.cfg["tester_file"]]:
+            for f in [self.cfg["tester_file"], self.cfg["harness_file"]]:
                 if (self.work / f).exists():
                     shutil.copy(self.work / f, self.dir / d / f)
         fa = dict(self.score(self.dir / "sol_a")[2])
@@ -850,14 +862,18 @@ class Run:
         return h.read_text(errors="replace")[-4000:] if h.exists() else "(none)"
 
     def protected(self):
-        return [f for f in [self.cfg["tester_file"]] + [p.name for p in self.work.glob(self.cfg["breaker_glob"])]
-                if (self.work / f).exists()]
+        return [f for f in [self.cfg["tester_file"], self.cfg["harness_file"]]
+                + [p.name for p in self.work.glob(self.cfg["breaker_glob"])] if (self.work / f).exists()]
 
     def phase_breaker(self, round_no):
         before = {p.name for p in self.work.glob(self.cfg["breaker_glob"])}
+        bfile = f"breaker_{round_no}{Path(self.cfg['tester_file']).suffix}"
+        harness = self.cfg["harness_file"]
         report = self.call("breaker", self.work,
-                           f"Find a violation the current tests miss. Name your test file breaker_{round_no}.c.\n"
-                           f"It is built and run with: {self.test_cmd(f'breaker_{round_no}.c')}",
+                           f"Find a violation the current tests miss. Name your test file `{bfile}`.\n"
+                           f"Use the harness `{harness}`" + ("" if (self.work / harness).exists() else " (missing in this run)")
+                           + f" and the coverage map `.mihenk/coverage.md`.\n"
+                           f"It is built and run with: {self.test_cmd(bfile)}",
                            f"breaker {round_no}")
         new = {p.name for p in self.work.glob(self.cfg["breaker_glob"])} - before
         git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])  # breaker is read-only on the source
