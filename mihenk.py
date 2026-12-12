@@ -35,7 +35,7 @@ from pathlib import Path
 
 ROLE_TIMEOUT = {"tester": 30, "solver": 30, "worker": 25, "breaker": 25, "architect": 20, "referee": 15,
                 "assessor": 3, "planner": 3, "reviewer": 20, "merger": 20, "distinguisher": 20, "arbiter": 10,
-                "checker": 10, "reporter": 10, "coder": 60}  # minutes
+                "checker": 10, "reporter": 10, "coder": 120}  # minutes
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 PASSED = re.compile(r"PASSED\s+(\d+)\s*/\s*(\d+)")
 FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
@@ -180,7 +180,7 @@ class Run:
         self.work = self.dir / "work"
         self.home = self.dir / "home"
         self.agents = Path(__file__).resolve().parent / "agents"
-        self.deadline = time.time() + args.minutes * 60
+        self.deadline = time.time() + args.minutes * 60 if args.minutes > 0 else float("inf")   # 0 = no limit
         self.sandbox = args.sandbox
         self.score_cmd = args.score_cmd
         self.use_cache = not getattr(args, "no_cache", False)
@@ -944,7 +944,7 @@ def main():
     r.add_argument("project")
     r.add_argument("--config")
     r.add_argument("--run-dir")
-    r.add_argument("--minutes", type=float, default=240)
+    r.add_argument("--minutes", type=float, default=240, help="time limit for the whole run; 0 means no limit")
     r.add_argument("--sandbox", action="store_true", help="run every role inside bubblewrap, seeing only its own directory")
     r.add_argument("--profile", choices=sorted(PROFILES), help="use this profile instead of asking the planner")
     r.add_argument("--question", help="for the review profile: the question (instead of the task file)")
