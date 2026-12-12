@@ -670,37 +670,47 @@ class Run:
             self.parallel([(self.run_solver, {"name": n, "msg": msg, "level": lvl}) for n in names])
         self.evaluate_solvers(names)
 
+    def copy_tests_to(self, d):
+        """Every solution is judged by the same, current tests."""
+        for name in (self.cfg["tester_file"], self.cfg["harness_file"]):
+            if (self.work / name).exists():
+                shutil.copy(self.work / name, d / name)
+
+    def rank(self, d):
+        """Ranking key of a solution: fewest failing rules first (one bug can fail thousands of checks in long
+        random sequences), then fewest failing checks, then the highest pass ratio."""
+        p, t_, fails = self.score(d)
+        rules = len({k for k, _ in fails})
+        return (rules, t_ - p, -(p / max(t_, 1))), p, t_
+
     def evaluate_solvers(self, names):
-        tf = self.work / self.cfg["tester_file"]
+        dirs = {n: self.dir / f"sol_{n}" for n in names}
+        for d in dirs.values():
+            self.copy_tests_to(d)
+        if len(names) == 2:
+            # clean the test before it decides anything: checks both solutions fail go to the referee first
+            self.diff_solutions()
+            self.check_shared_failures()
+            for d in dirs.values():
+                self.copy_tests_to(d)
         results = []
-        for name in names:
-            d = self.dir / f"sol_{name}"
-            if tf.exists():
-                shutil.copy(tf, d / tf.name)   # every solution is judged by the same tests
-                hf = self.work / self.cfg["harness_file"]
-                if hf.exists():
-                    shutil.copy(hf, d / hf.name)
-            p, t_, _ = self.score(d)
-            failing = t_ - p
-            self.log(f"solver {name}: {p}/{t_} ({failing} failing checks)")
+        for name, d in dirs.items():
+            key, p, t_ = self.rank(d)
+            self.log(f"solver {name}: {p}/{t_} ({key[1]} failing checks in {key[0]} rules)")
             self.external_score(d, f"solver {name}")
-            # judged by failing checks, not passed ones: random tests run a different number of checks per solution
-            results.append((-failing, p / max(t_, 1), name, d))
-        best = max(results)
-        best = (-best[0], best[2], best[3])
+            results.append((key, name, d))
+        key, best_name, best_dir = min(results)
         for f in self.cfg["editable"]:
-            shutil.copy(best[2] / f, self.work / f)
-        notes = best[2] / ".mihenk" / "solution-notes.md"
+            shutil.copy(best_dir / f, self.work / f)
+        notes = best_dir / ".mihenk" / "solution-notes.md"
         if notes.exists():
             shutil.copy(notes, self.work / ".mihenk" / "solution-notes.md")
         self.stage()
-        git(self.work, "commit", "-qm", f"mihenk: solver {best[1]} ({best[0]})")
-        self.log(f"kept solver {best[1]} ({best[0]} failing checks)", failing={n: -f for f, _, n, _ in results})
-        if len(results) == 2:
-            self.diff_solutions()
-            self.check_shared_failures()
-            if self.minutes_left() > 30:
-                self.distinguish(best[1])
+        git(self.work, "commit", "-qm", f"mihenk: solver {best_name} ({key[1]} failing in {key[0]} rules)")
+        self.log(f"kept solver {best_name} ({key[1]} failing checks in {key[0]} rules)",
+                 ranking={n: list(k) for k, n, _ in results})
+        if len(names) == 2 and self.minutes_left() > 30:
+            self.distinguish(best_name)
 
     def model_cmd(self):
         """The test command with the editable source replaced by the tester's model."""
@@ -803,9 +813,8 @@ class Run:
     def check_shared_failures(self, limit=6):
         """A check that BOTH independent solutions fail may be a wrong test. Let the referee look first."""
         for d in ("sol_a", "sol_b"):
-            for f in [self.cfg["tester_file"], self.cfg["harness_file"]]:
-                if (self.work / f).exists():
-                    shutil.copy(self.work / f, self.dir / d / f)
+            if (self.dir / d).exists():
+                self.copy_tests_to(self.dir / d)
         fa = dict(self.score(self.dir / "sol_a")[2])
         fb = dict(self.score(self.dir / "sol_b")[2])
         shared = [k for k in fa if k in fb and k.startswith("tester:")]

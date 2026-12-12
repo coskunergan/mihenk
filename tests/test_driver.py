@@ -149,6 +149,28 @@ class SolverChoiceTests(unittest.TestCase):
             r.evaluate_solvers(["a", "b"])
             self.assertIn("solution a", (r.work / "sol.sh").read_text())
 
+    def test_test_is_cleaned_before_it_chooses(self):
+        """A wrong check that the referee removes must not decide which solution is kept."""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "test_mihenk.sh").write_text("sh sol.sh\n")
+            for name, body in (("a", "echo 'FAILED: R18 wrong'; echo 'FAILED: R18 wrong'; echo 'PASSED 8/10'"),
+                               ("b", "echo 'FAILED: R1 real'; echo 'PASSED 9/10'")):
+                d = r.dir / f"sol_{name}"
+                shutil.copytree(r.work, d)
+                (d / "sol.sh").write_text(body + "\n")
+            order = []
+
+            def clean():
+                order.append("clean")
+                r.disputed.add("tester:R18")   # the referee judged R18 wrong
+            r.check_shared_failures = clean
+            r.diff_solutions = lambda: None
+            r.distinguish = lambda kept: None
+            r.evaluate_solvers(["a", "b"])
+            self.assertEqual(order, ["clean"])
+            self.assertIn("R18", (r.work / "sol.sh").read_text(), "with R18 excluded, a has fewer failing rules")
+
 
 class FixTests(unittest.TestCase):
     def test_a_fix_that_crashes_the_code_is_reverted(self):
