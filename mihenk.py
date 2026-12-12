@@ -206,6 +206,7 @@ class Run:
         self.forced_profile = getattr(args, "profile", None)
         self.question = getattr(args, "question", None)
         self.tests = []      # list of (name, command)
+        self.known_totals = {}  # test name -> number of checks it ran when it last completed
 
     # ---------- logging ----------
     def log(self, msg, **data):
@@ -228,8 +229,8 @@ class Run:
         i = text.index("{") + 1
         deny = '\n  "permissions": [{"action": "websearch", "resource": "*", "effect": "deny"}],'
         text = text[:i] + deny + text[i:]
-        text = self.ensure_model(text, self.cfg["model"])
-        text = self.ensure_model(text, self.cfg["model_parallel"])
+        text = self.ensure_model(text, self.cfg["model"], self.cfg.get("context", 262144))
+        text = self.ensure_model(text, self.cfg["model_parallel"], self.cfg.get("context_parallel", 196608))
         base = re.search(r'"baseURL"\s*:\s*"([^"]+)"', text)
         slots = max(1, int(self.cfg.get("parallel", 1)))
         for k in range(slots):
@@ -252,7 +253,7 @@ class Run:
         self.make_workspace(self.work)
         self.log("setup", run_dir=str(self.dir), project=str(self.project), model=self.cfg["model"], slots=slots)
 
-    def ensure_model(self, text, model):
+    def ensure_model(self, text, model, context=131072):
         """If the run's model (provider/name) is not declared in the OpenCode config, declare it as a copy of
         the provider's first model entry, so a server-side alias such as qwen4-par needs no change to the user's
         own configuration."""
@@ -264,7 +265,7 @@ class Run:
         if not m:
             return text
         entry = (f'\n        "{name}": {{"name": "{name} (mihenk)", '
-                 f'"limit": {{"context": 131072, "output": 65536}}}},')
+                 f'"limit": {{"context": {context}, "output": 65536}}}},')
         return text[:m.end()] + entry + text[m.end():]
 
     def install_agents(self, dest):
@@ -314,14 +315,15 @@ class Run:
         git(path, "commit", "-qm", "mihenk: start")
 
     # ---------- running roles ----------
-    def assess(self, role, message, key):
+    def assess(self, role, message, key, slot=0):
         """Thinking level for a job. A short assessor call rates a new job; a job that already failed
         keeps its raised level."""
         if key in self.level:
             return self.level[key]
         if not self.proxies:
             return ROLE_START.get(role, 1)
-        out = self.call("assessor", self.work, f"Role: {role}\nJob:\n{message[:6000]}", f"assess {key}", level=0)
+        out = self.call("assessor", self.work, f"Role: {role}\nJob:\n{message[:6000]}", f"assess {key}", level=0,
+                        slot=slot)
         m = re.search(r"LEVEL:\s*([0-4])", out)
         lvl = int(m.group(1)) if m else ROLE_START.get(role, 1)
         r = re.search(r"REASON:\s*(.+)", out)
@@ -422,8 +424,14 @@ class Run:
             m = PASSED.findall(out)
             if m:
                 a, b = map(int, m[-1])
+                self.known_totals[name] = max(b, self.known_totals.get(name, 0))
+            elif code == 0:
+                a, b = 1, 1
             else:
-                a, b = (1 if code == 0 else 0), 1
+                # the test crashed, timed out or did not build: all its checks count as failing, otherwise a crash
+                # would look like an improvement (1 failing check instead of 54)
+                b = max(self.known_totals.get(name, 1), 1)
+                a = 0
             passed, total = passed + a, total + b
             fails = FAILED.findall(out)
             if fails:
@@ -535,7 +543,8 @@ class Run:
             self.log(f"tester reused from cache {cache.name} (same role file, task, model and job)")
         else:
             self.call("tester", self.work, message, "tester",
-                      level=level if level is not None else self.assess("tester", message, "tester"), slot=slot)
+                      level=level if level is not None else self.assess("tester", message, "tester", slot=slot),
+                      slot=slot)
             if (self.work / f).exists() and ((self.work / m).exists() or not need_model):
                 cache.mkdir(parents=True, exist_ok=True)
                 shutil.copy(self.work / f, cache / f)
@@ -657,6 +666,9 @@ class Run:
                            timeout=self.cfg["test_timeout"])
         out = p.stdout + p.stderr
         fails = len(FAILED.findall(out))
+        pm = PASSED.findall(out)
+        if pm:
+            self.known_totals["tester"] = int(pm[-1][1])
         self.log(f"tester test on its own model: exit {p.returncode}, {fails} failures, "
                  f"{(PASSED.findall(out) or [('?', '?')])[-1]}")
         private = self.dir / "private"
@@ -690,8 +702,11 @@ class Run:
             git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
             self.stage()
             git(self.work, "commit", "-qm", f"mihenk: tester fix {key}")
-            still = key in {k for k, _ in self.score(self.dir / "sol_a")[2]} and \
-                key in {k for k, _ in self.score(self.dir / "sol_b")[2]}
+            dirs = [d for d in (self.dir / "sol_a", self.dir / "sol_b") if d.exists()] or [self.work]
+            for d in dirs:
+                if d != self.work:
+                    shutil.copy(self.work / file, d / file)    # judge with the fixed test
+            still = all(key in {k for k, _ in self.score(d)[2]} for d in dirs)
             if still:
                 self.disputed.add(key)
                 self.log(f"{key} still fails both solutions after the tester fix; excluded from the gate")
@@ -774,7 +789,7 @@ class Run:
         b = {k for k, _ in self.score(self.dir / "sol_b", tests)[2]}
         self.log("differential", only_a_fails=sorted(a - b), only_b_fails=sorted(b - a), both_fail=sorted(a & b))
 
-    def fix(self, key, text, tests_txt):
+    def fix(self, key, text, tests_txt, before=None):
         n = self.attempts.get(key, 0)
         design = self.work / ".mihenk" / "design-change.md"
         if n == 2 and self.plan.get("architect", True):
@@ -787,7 +802,7 @@ class Run:
             self.log(f"giving up on {key}")
             return
         extra = " Apply the design change in .mihenk/design-change.md." if design.exists() and n >= 2 else ""
-        b_pass, b_total, _ = self.score(self.work)
+        b_pass, b_total = before if before else self.score(self.work)[:2]
         before = b_total - b_pass          # failing checks; the number of checks can change with the code
         job = (f"Fix this bug.{extra}\n{text}\n\n"
                f"Finish criterion: the failure above no longer appears.\n"
@@ -846,6 +861,14 @@ class Run:
                            f"breaker {round_no}")
         new = {p.name for p in self.work.glob(self.cfg["breaker_glob"])} - before
         git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])  # breaker is read-only on the source
+        for n in sorted(new):
+            r = subprocess.run(self.test_cmd(n), shell=True, cwd=self.work, capture_output=True, text=True,
+                               timeout=self.cfg["test_timeout"])
+            out = r.stdout + r.stderr
+            if r.returncode != 0 and not FAILED.search(out) and not PASSED.search(out) and "error" in out.lower():
+                (self.work / n).unlink()
+                new.discard(n)
+                self.log(f"breaker test {n} does not build or run; removed")
         if new:
             git(self.work, "add", "--", *sorted(new))
             git(self.work, "commit", "-qm", f"mihenk: breaker {round_no}")
@@ -881,8 +904,7 @@ class Run:
             if fails:
                 clean_rounds = 0
                 tests_txt = "\n".join(f"- {c}" for _, c in self.collect_tests(self.work))
-                before = self.score(self.work)[0]
-                self.fix(*fails[0], tests_txt)
+                self.fix(*fails[0], tests_txt, before=(passed, total))
                 if self.extra_bugs and fails[0] == self.extra_bugs[0]:
                     if self.attempts.get(fails[0][0]) is None or fails[0][0] in self.stuck:
                         self.extra_bugs.pop(0)  # fixed (attempts cleared) or given up
