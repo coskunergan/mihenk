@@ -169,8 +169,12 @@ class Run:
         cfg_path = Path(args.config) if args.config else self.project / "mihenk.json"
         self.cfg = json.loads(cfg_path.read_text())
         self.cfg.setdefault("task", "TASK.md")
-        self.cfg.setdefault("model", "masaustu/qwen4-par#low")
-        self.cfg.setdefault("parallel", 3)   # requests the model server takes at once (qwen4-par: 3)
+        # Roles that run one at a time use the full-context model (256K): in the first heavy run the worker,
+        # architect and breaker reached 106-113K of a 128K window. Only roles that run at the same time use the
+        # parallel model (3 requests x 128K); the solvers reached at most 86K there.
+        self.cfg.setdefault("model", "masaustu/qwen4#low")
+        self.cfg.setdefault("model_parallel", "masaustu/qwen4-par#low")
+        self.cfg.setdefault("parallel", 3)   # requests the parallel model takes at once
         self.cfg.setdefault("tester_file", "test_mihenk.c")
         self.cfg.setdefault("model_file", "model_mihenk.c")
         self.cfg.setdefault("breaker_glob", "breaker_*.c")
@@ -188,6 +192,7 @@ class Run:
         self.proxies = []    # one per slot
         self.homes = []      # one OpenCode home per slot
         self.lock = threading.Lock()
+        self.in_parallel = False
         self.cache_root = Path.home() / "mihenk-runs" / "cache"
         self.t0 = time.time()
         self.attempts = {}   # bug key -> number of worker attempts
@@ -223,7 +228,8 @@ class Run:
         i = text.index("{") + 1
         deny = '\n  "permissions": [{"action": "websearch", "resource": "*", "effect": "deny"}],'
         text = text[:i] + deny + text[i:]
-        text = self.ensure_model(text)
+        text = self.ensure_model(text, self.cfg["model"])
+        text = self.ensure_model(text, self.cfg["model_parallel"])
         base = re.search(r'"baseURL"\s*:\s*"([^"]+)"', text)
         slots = max(1, int(self.cfg.get("parallel", 1)))
         for k in range(slots):
@@ -246,11 +252,11 @@ class Run:
         self.make_workspace(self.work)
         self.log("setup", run_dir=str(self.dir), project=str(self.project), model=self.cfg["model"], slots=slots)
 
-    def ensure_model(self, text):
+    def ensure_model(self, text, model):
         """If the run's model (provider/name) is not declared in the OpenCode config, declare it as a copy of
         the provider's first model entry, so a server-side alias such as qwen4-par needs no change to the user's
         own configuration."""
-        prov, _, rest = self.cfg["model"].partition("/")
+        prov, _, rest = model.partition("/")
         name = rest.split("#")[0]
         if f'"{name}"' in text:
             return text
@@ -275,6 +281,7 @@ class Run:
         """Run jobs at the same time, one slot each. jobs: list of (function, kwargs); each function takes slot=."""
         if len(self.homes) < 2 or len(jobs) < 2:
             return [fn(slot=0, **kw) for fn, kw in jobs]
+        self.in_parallel = True
         results = [None] * len(jobs)
         threads = []
         for n, (fn, kw) in enumerate(jobs):
@@ -284,6 +291,7 @@ class Run:
             threads[-1].start()
         for th in threads:
             th.join()
+        self.in_parallel = False
         return results
 
     def make_workspace(self, path):
@@ -331,8 +339,9 @@ class Run:
             proxy.job_used = 0
             before = dict(proxy.usage)
         minutes = min(ROLE_TIMEOUT[role], max(1, self.minutes_left()))
+        model = self.cfg["model_parallel"] if self.in_parallel else self.cfg["model"]
         cmd = ["opencode", "run", "--standalone", "--auto", "--agent", f"mihenk-{role}",
-               "-m", self.cfg["model"], "--title", title, message]
+               "-m", model, "--title", title, message]
         env = {"HOME": str(home), "PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8", "TERM": "dumb"}
         if self.sandbox:
             cmd = self.bwrap(workdir, home) + cmd
