@@ -75,6 +75,14 @@ Each run writes to `~/mihenk-runs/<time>/`: `log.txt`, `events.jsonl`, every rol
 
 With `--sandbox`, each role sees only its own working directory. The two solvers cannot see each other.
 
+## Tests of the driver
+
+`tests/test_driver.py` checks the driver's decisions with fake roles, in under a second, without a model or a compiler: a crash counts as all checks failing, a gate in a parallel job stops the run, a tester's test must pass on its own model, the solution with fewer failing checks is kept, a fix that crashes the code is undone, scratch files stay out of commits, and a run without a time limit still ends.
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
 ## Benchmark
 
 `benchmark/kvstore/` contains a power-fail-safe key-value store on simulated NOR flash (4 × 2048-byte sectors, 2 KB RAM, transactions, wear levelling, power cuts at any write or erase). The task text (`TASK.md`) is in Turkish. The hidden test (38 checks) is intentionally not published, so that it stays useful.

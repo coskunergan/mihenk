@@ -33,7 +33,7 @@ import http.server
 import urllib.parse
 from pathlib import Path
 
-ROLE_TIMEOUT = {"tester": 30, "solver": 30, "worker": 25, "breaker": 25, "architect": 20, "referee": 15,
+ROLE_TIMEOUT = {"tester": 45, "solver": 30, "worker": 25, "breaker": 25, "architect": 20, "referee": 15,
                 "assessor": 3, "planner": 3, "reviewer": 20, "merger": 20, "distinguisher": 20, "arbiter": 10,
                 "checker": 10, "reporter": 10, "coder": 120}  # minutes
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -203,6 +203,8 @@ class Run:
         self.level = {}         # job key -> current thinking level (raised when a job fails)
         self.extra_bugs = []    # bugs found without a test (distinguisher, goal checker): (key, text)
         self.goal_checked = False
+        self.worker_calls = 0
+        self.max_worker_calls = 40
         self.plan = dict(DEFAULT_PLAN)
         self.forced_profile = getattr(args, "profile", None)
         self.question = getattr(args, "question", None)
@@ -289,13 +291,19 @@ class Run:
         queue = list(enumerate(jobs))
         qlock = threading.Lock()
 
+        errors = []
+
         def worker(slot):
             while True:
                 with qlock:
-                    if not queue:
+                    if not queue or errors:
                         return
                     n, (fn, kw) = queue.pop(0)
-                results[n] = fn(slot=slot, **kw)
+                try:
+                    results[n] = fn(slot=slot, **kw)
+                except BaseException as e:   # SystemExit included: a gate in a parallel job must stop the run
+                    errors.append(e)
+                    return
 
         threads = [threading.Thread(target=worker, args=(s,)) for s in range(min(len(self.homes), len(jobs)))]
         for th in threads:
@@ -303,6 +311,8 @@ class Run:
         for th in threads:
             th.join()
         self.in_parallel = False
+        if errors:
+            raise errors[0]
         return results
 
     def make_workspace(self, path):
@@ -366,6 +376,9 @@ class Run:
         try:
             p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=minutes * 60)
             out = ANSI.sub("", p.stdout + p.stderr)
+            if p.returncode != 0:
+                first_error = next((x for x in out.splitlines() if "error" in x.lower()), out[-200:])
+                self.log(f"WARNING: {role} exited with code {p.returncode}: {first_error.strip()[:200]}")
         except subprocess.TimeoutExpired as e:
             out = ANSI.sub("", (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""))
             out += f"\n[mihenk: {role} stopped after {minutes:.0f} minutes]"
@@ -426,6 +439,10 @@ class Run:
             if m:
                 a, b = map(int, m[-1])
                 self.known_totals[name] = max(b, self.known_totals.get(name, 0))
+            elif FAILED.search(out):
+                nf = len(FAILED.findall(out))
+                b = max(self.known_totals.get(name, 0), nf)
+                a = b - nf
             elif code == 0:
                 a, b = 1, 1
             else:
@@ -540,6 +557,7 @@ class Run:
         cache = self.cache_root / f"tester-{self.tester_key(message)}"
         extras = [self.cfg["harness_file"], ".mihenk/coverage.md"]
         cached = self.use_cache and (cache / f).exists() and ((cache / m).exists() or not need_model)
+        lvl = level
         if cached:
             for x in [f, m] + extras:
                 if (cache / Path(x).name).exists():
@@ -568,6 +586,18 @@ class Run:
                                  f"Last output:\n{out[-1500:]}")
             self.hide_model()
         else:
+            ok, out = self.builds_and_runs(f)
+            tries = 0
+            while not ok and tries < 2 and not cached:
+                tries += 1
+                self.log(f"tester's test does not build or run; back to the tester ({tries}/2)")
+                self.call("tester", self.work, f"Your test does not build or does not run to its end. Fix it.\n"
+                          f"Command: {self.test_cmd(f)}\nOutput (last lines):\n{out[-3000:]}", f"tester fix {tries}",
+                          level=lvl, slot=slot)
+                ok, out = self.builds_and_runs(f)
+            if not ok:
+                raise SystemExit("mihenk: the tester's test does not build or run; the run cannot rely on it. "
+                                 f"Last output:\n{out[-1500:]}")
             p_, t_, fails = self.score(self.work, [("tester", self.test_cmd(f))])
             self.log(f"tester test on the current code: {p_}/{t_}, failing {[k for k, _ in fails][:8]}")
         if not cached:   # only a proven result is worth reusing
@@ -677,6 +707,16 @@ class Run:
         cmd = self.test_cmd(self.cfg["tester_file"])
         return cmd.replace(self.cfg["editable"][0], self.cfg["model_file"], 1)
 
+    def builds_and_runs(self, test_file):
+        """True if a test builds and runs to its end: it prints a PASSED line (failures are allowed)."""
+        try:
+            p = subprocess.run(self.test_cmd(test_file), shell=True, cwd=self.work, capture_output=True, text=True,
+                               timeout=self.cfg["test_timeout"])
+            out = p.stdout + p.stderr
+        except subprocess.TimeoutExpired:
+            return False, f"timeout after {self.cfg['test_timeout']} s"
+        return bool(PASSED.search(out)), out
+
     def model_check(self):
         """Build and run the tester's test against the tester's own model. Passes only with a PASSED line,
         no FAILED line and exit code 0."""
@@ -696,6 +736,16 @@ class Run:
         self.log(f"tester test on its own model: exit {code}, {fails} failures, "
                  f"{pm[-1] if pm else 'no PASSED line'}{'' if ok else ' -> NOT PROVEN'}")
         return ok, out
+
+    def recheck_model(self):
+        """After the test changed: bring the hidden model back for one proof run, then hide it again."""
+        hidden = self.dir / "private" / self.cfg["model_file"]
+        if not hidden.exists():
+            return True   # no model in this profile (existing code)
+        shutil.copy(hidden, self.work / self.cfg["model_file"])
+        ok, _ = self.model_check()
+        (self.work / self.cfg["model_file"]).unlink(missing_ok=True)
+        return ok
 
     def hide_model(self):
         """The model leaves the project, so that no solver can copy it."""
@@ -727,6 +777,12 @@ class Run:
                       f"Referee:\n{report[:1500]}\n\nFix only this check in `{file}` so that it enforces exactly "
                       f"what the specification requires. Keep everything else.", f"tester fix {key}")
             git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
+            if not self.recheck_model():
+                git(self.work, "checkout", "-q", "HEAD", "--", *[x for x in (file, self.cfg["harness_file"])
+                                                                if (self.work / x).exists()])
+                self.disputed.add(key)
+                self.log(f"the tester's fix of {key} broke the test on its own model; fix undone, check excluded")
+                return False
             self.stage()
             git(self.work, "commit", "-qm", f"mihenk: tester fix {key}")
             dirs = [d for d in (self.dir / "sol_a", self.dir / "sol_b") if d.exists()] or [self.work]
@@ -818,6 +874,7 @@ class Run:
 
     def fix(self, key, text, tests_txt, before=None):
         n = self.attempts.get(key, 0)
+        self.worker_calls += 1
         design = self.work / ".mihenk" / "design-change.md"
         if n == 2 and self.plan.get("architect", True):
             self.call("architect", self.work,
@@ -927,6 +984,9 @@ class Run:
     def loop(self):
         clean_rounds, breaker_round = 0, 1
         while self.minutes_left() > 5:
+            if self.worker_calls >= self.max_worker_calls:
+                self.log(f"stopping: {self.max_worker_calls} worker calls used")
+                return
             passed, total, fails = self.score(self.work)
             fails = [(k, t) for k, t in fails if k not in self.stuck]
             self.log(f"score {passed}/{total}, open failures {len(fails)}")
