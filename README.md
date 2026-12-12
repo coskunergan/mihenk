@@ -88,7 +88,8 @@ Results so far. One run each, Qwen4-35B-A3B at 4 bit, local, single prompt, isol
 | GVS v1 (paper-style scaffold) | 28 / 38 | 89 min |
 | GVS v2 (previous agents), effort low | 20 / 38 (stopped) | 306 min |
 | Mihenk, profile single (the plain coder alone, same thinking budgets, 256K) | 27 / 38 | 17 min |
-| **Mihenk, profile heavy** (thinking budgets, parallel tester and solvers, 128K) | **35 / 38** | 120 min (time limit) |
+| Mihenk, profile heavy (thinking budgets, parallel tester and solvers, 128K, level 4) | 35 / 38 | 120 min (time limit) |
+| **Mihenk, profile heavy** (256K for roles that run alone, level capped at 3, no time limit) | **35 / 38** | **73 min**, finished on its own |
 
 Small end-to-end tests of the current Mihenk (known answers, Qwen4 4-bit with thinking budgets):
 
