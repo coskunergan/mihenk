@@ -2,3 +2,5 @@
 *.o
 test_basic
 test_gvs
+__pycache__/
+*.pyc

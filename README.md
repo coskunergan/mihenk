@@ -75,9 +75,15 @@ Each run writes to `~/mihenk-runs/<time>/`: `log.txt`, `events.jsonl`, every rol
 
 With `--sandbox`, each role sees only its own working directory. The two solvers cannot see each other.
 
+The tester's model and the modeler's model are swapped in for the editable source by renaming it in `test_template`. If the test command does not name the source (for example `make test`), set `"model_template"` with `{file}`, `{bin}` and `{model}`; the run stops with a clear message otherwise.
+
+Known limits of the isolation:
+- Referees and the arbiter work in copies that do not hold the solution source. The tester works in the project; for new code the source is still a stub, for a change to existing code it must build against the real code. A `read: deny` rule alone does not stop a role with a shell from reading a file.
+- The sandbox keeps the network: the roles reach the model server through it. OpenCode's web search is denied, but a shell command could still reach the network.
+
 ## Tests of the driver
 
-`tests/test_driver.py` checks the driver's decisions with fake roles, in under a second, without a model or a compiler: a crash counts as all checks failing, a gate in a parallel job stops the run, a tester's test must pass on its own model, the solution with fewer failing checks is kept, a fix that crashes the code is undone, scratch files stay out of commits, and a run without a time limit still ends.
+`tests/test_driver.py` checks the driver's decisions with fake roles, in under a second, without a model or a compiler: a crash counts as all checks failing, a gate in a parallel job stops the run, a tester's test must pass on its own model, the solution with fewer failing checks is kept, a fix that crashes the code is undone, scratch files stay out of commits, and a run without a time limit still ends. Since the code review of 2026-12-12 also: excluded rules do not count, a worker cannot change tests or other project files, partial progress does not count toward giving up, a bug without a test needs its probe to change, referees work in separate copies without the solution, the last verdict line counts, a hanging breaker test does not stop the run, and the budget proxy passes chunked bodies and path prefixes.
 
 ```bash
 python3 -m unittest discover -s tests -v

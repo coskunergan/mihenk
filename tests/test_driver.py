@@ -24,7 +24,7 @@ def make_run(tmp, profile="heavy", **cfg_extra):
     (proj / "sol.sh").write_text("# stub\n")
     (proj / "basic.sh").write_text("exit 0\n")
     cfg = {"task": "TASK.md", "editable": ["sol.sh"], "basic_test": "sh basic.sh",
-           "test_template": "sh {file}", "tester_file": "test_mihenk.sh", "model_file": "model_mihenk.sh",
+           "test_template": "sh {file} sol.sh", "tester_file": "test_mihenk.sh", "model_file": "model_mihenk.sh",
            "harness_file": "harness_mihenk.sh", "model2_file": "model2_mihenk.sh", "breaker_glob": "breaker_*.sh", "test_timeout": 20, "parallel": 2}
     cfg.update(cfg_extra)
     (proj / "mihenk.json").write_text(json.dumps(cfg))
@@ -324,6 +324,201 @@ class CrossCheckTests(unittest.TestCase):
             calls = self.referees(r, [])
             r.cross_check()
             self.assertEqual(calls.calls, [])
+
+
+class ReviewFixTests(unittest.TestCase):
+    """Failure modes found in the code review of 2026-12-12."""
+
+    def commit(self, r):
+        mihenk.git(r.work, "add", "-A")
+        mihenk.git(r.work, "commit", "-qm", "base")
+
+    def test_excluded_rule_counts_neither_failing_nor_passing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.disputed.add("t:R9")
+            out = "for i in $(seq 1 500); do echo 'FAILED: R9 x'; done; echo 'FAILED: R1 y'; echo 'PASSED 499/1000'"
+            p, t, fails = r.score(r.work, [("t", out)])
+            self.assertEqual(t - p, 1, "only the R1 check may count as failing")
+            self.assertEqual([k for k, _ in fails], ["t:R1"])
+
+    def test_worker_may_not_change_other_project_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "basic.sh").write_text("sh sol.sh\n")
+            (r.work / "sol.sh").write_text("echo 'PASSED 1/2'\n")
+            self.commit(r)
+
+            def cheat(w, msg):
+                (w / "basic.sh").write_text("echo 'PASSED 2/2'\n")     # rewrites the basic test
+                (w / "breaker_9.sh").write_text("echo 'PASSED 1/1'\n")  # and plants a test
+            r.call = Fake(r, {"worker": cheat})
+            r.assess = lambda *a, **k: 1
+            r.fix("basic", "bug", "- sh basic.sh")
+            self.assertEqual((r.work / "basic.sh").read_text(), "sh sol.sh\n")
+            self.assertFalse((r.work / "breaker_9.sh").exists())
+
+    def test_partial_progress_does_not_count_toward_giving_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "basic.sh").write_text("sh sol.sh\n")
+            (r.work / "sol.sh").write_text("for i in $(seq 1 9); do echo 'FAILED: R1 x'; done; echo 'PASSED 1/10'\n")
+            self.commit(r)
+            left = [8]
+
+            def better(w, msg):
+                (w / "sol.sh").write_text(f"for i in $(seq 1 {left[0]}); do echo 'FAILED: R1 x'; done; "
+                                          f"echo 'PASSED {10 - left[0]}/10'\n")
+                left[0] -= 1
+            r.call = Fake(r, {"worker": better, "architect": lambda w, m: None})
+            r.assess = lambda *a, **k: 1
+            for _ in range(6):
+                r.fix("basic:R1", "bug", "- sh basic.sh")
+            self.assertNotIn("basic:R1", r.stuck, "every attempt made progress")
+
+    def test_bug_without_test_needs_its_probe_to_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "sol.sh").write_text("echo wrong\n")
+            self.commit(r)
+            r.extra_meta["probe:1"] = {"file": "probe_mihenk.sh", "source": "sh sol.sh\n", "line": 0,
+                                       "bad": "wrong", "good": "right"}
+            r.call = Fake(r, {"worker": lambda w, m: (w / "sol.sh").write_text("# comment\necho wrong\n")})
+            r.assess = lambda *a, **k: 1
+            r.fix("probe:1", "bug", "- sh basic.sh")
+            self.assertEqual((r.work / "sol.sh").read_text(), "echo wrong\n", "an edit that leaves the bug must go")
+            r.call = Fake(r, {"worker": lambda w, m: (w / "sol.sh").write_text("echo right\n")})
+            r.fix("probe:1", "bug", "- sh basic.sh")
+            self.assertEqual((r.work / "sol.sh").read_text(), "echo right\n")
+
+    def test_referees_work_in_separate_copies_without_the_solution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            seen = []
+
+            def call(role, workdir, message, title, level=None, slot=0):
+                seen.append((Path(workdir), (Path(workdir) / "sol.sh").exists()))
+                (Path(workdir) / "referee_check.sh").write_text(title)
+                return "notes\nTEST_WRONG\n...\nTEST_RIGHT\n"
+            r.call = call
+            result, _ = r.judge("tester:R1", "FAILED: R1", "test_mihenk.sh")
+            self.assertEqual(result, "right", "the last verdict line counts")
+            self.assertNotEqual(seen[0][0], seen[1][0])
+            self.assertFalse(any(has for _, has in seen), "a referee must not see the solution")
+            self.assertFalse(any(d.exists() for d, _ in seen))
+
+    def test_cross_check_limit_keeps_unjudged_rules_in_the_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "test_mihenk.sh").write_text(
+                "if grep -q independent model2_mihenk.sh 2>/dev/null; then "
+                "for i in 1 2 3; do echo \"FAILED: R$i x\"; done; echo 'PASSED 7/10'; exit 1; fi\n")
+            (r.dir / "private").mkdir()
+            (r.dir / "private" / "model2_mihenk.sh").write_text("independent\n")
+            self.commit(r)
+            r.call = lambda role, *a, **k: "TEST_RIGHT"
+            r.cross_check(limit=1)
+            self.assertEqual(r.disputed, set())
+
+    def test_model_command_must_name_the_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, test_template="make {bin}")
+            with self.assertRaises(SystemExit):
+                r.model_cmd()
+            r.cfg["model_template"] = "make {bin} SRC={model}"
+            self.assertEqual(r.model_cmd(), "make test_mihenk SRC=model_mihenk.sh")
+
+    def test_breaker_1_does_not_claim_breaker_10_and_a_hang_is_caught(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, test_timeout=1)
+            (r.work / "breaker_10.sh").write_text("echo 'FAILED: R1 x'; exit 1\n")
+            self.commit(r)
+            r.call = Fake(r, {"breaker": lambda w, m: (w / "breaker_1.sh").write_text("sleep 5\n")})
+            judged = []
+            r.validate = lambda k, t: judged.append(k) or True
+            r.phase_breaker(1)
+            self.assertNotIn("breaker_10:R1", judged)
+            self.assertIn("breaker_1", judged)
+
+    def test_removed_breaker_test_is_not_judged_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "breaker_1.sh").write_text("echo 'FAILED: R1 x'; echo 'FAILED: R2 y'\n")
+            self.commit(r)
+            r.call = lambda role, *a, **k: "TEST_WRONG"
+            r.validate("breaker_1:R1", "x")
+            r.call = lambda *a, **k: self.fail("judged a removed test")
+            self.assertFalse(r.validate("breaker_1:R2", "y"))
+
+    def test_a_gate_stops_the_other_slot_at_once(self):
+        import subprocess
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+
+            def long(slot):
+                p = subprocess.Popen(["sleep", "30"])
+                r.running[slot] = p
+                p.wait()
+
+            def bad(slot):
+                time.sleep(0.2)
+                raise SystemExit("gate")
+            t = time.time()
+            with self.assertRaises(SystemExit):
+                r.parallel([(long, {}), (bad, {})])
+            self.assertLess(time.time() - t, 10)
+
+
+class ProxyTests(unittest.TestCase):
+    def test_chunked_body_and_path_prefix(self):
+        import http.client
+        import http.server
+        import threading
+        got = {}
+
+        class Up(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                got["path"] = self.path
+                got["body"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                data = b'{"usage": {"completion_tokens_details": {"reasoning_tokens": 5}}}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Up)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        proxy = mihenk.BudgetProxy(f"http://127.0.0.1:{up.server_address[1]}/api/v2")
+        proxy.budget = 2000
+        c = http.client.HTTPConnection("127.0.0.1", proxy.port)
+        body = b'{"messages": []}'
+        c.putrequest("POST", proxy.path + "/chat/completions")
+        c.putheader("Transfer-Encoding", "chunked")
+        c.endheaders()
+        c.send(b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body))
+        c.getresponse().read()
+        c.close()
+        import time
+        for _ in range(50):          # the proxy counts after it has sent the last chunk
+            if proxy.usage["reasoning"]:
+                break
+            time.sleep(0.02)
+        self.assertEqual(got["path"], "/api/v2/chat/completions")
+        self.assertEqual(got["body"]["reasoning"], {"max_tokens": 2000})
+        self.assertEqual(proxy.usage["reasoning"], 5)
+        up.shutdown()
+        up.server_close()
+        proxy.server.shutdown()
+        proxy.server.server_close()
+
+
+class VerdictTests(unittest.TestCase):
+    def test_last_verdict_line_wins(self):
+        out = "tool log: the example says\nA\n...thinking...\nB\n"
+        self.assertEqual(mihenk.last_word(out, ("A", "B", "NEITHER", "OPEN")), "B")
 
 
 if __name__ == "__main__":
