@@ -35,7 +35,7 @@ from pathlib import Path
 
 ROLE_TIMEOUT = {"tester": 30, "solver": 30, "worker": 25, "breaker": 25, "architect": 20, "referee": 15,
                 "assessor": 3, "planner": 3, "reviewer": 20, "merger": 20, "distinguisher": 20, "arbiter": 10,
-                "checker": 10, "reporter": 10}  # minutes
+                "checker": 10, "reporter": 10, "coder": 60}  # minutes
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 PASSED = re.compile(r"PASSED\s+(\d+)\s*/\s*(\d+)")
 FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
@@ -46,7 +46,7 @@ FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
 BUDGET_LEVELS = [2000, 4000, 8000, 16000, 32000]
 ROLE_START = {"tester": 2, "solver": 2, "worker": 2, "breaker": 1, "architect": 3, "referee": 1, "assessor": 0,
               "planner": 0, "distinguisher": 2, "arbiter": 1, "checker": 1, "reviewer": 1, "merger": 1,
-              "reporter": 0}
+              "reporter": 0, "coder": 2}
 # Roles that write code never go below this level: on Qwen4 a 4k thinking budget was measured too short for coding.
 # A job's total thinking across all its requests is capped at JOB_FACTOR x its per-request budget. After that every
 # request of the job gets FLOOR_BUDGET, so the role stops deliberating and writes, runs and tests instead.
@@ -57,7 +57,7 @@ ROLE_MIN = {"tester": 2, "solver": 2, "worker": 1, "distinguisher": 1}
 # Roles that only read and explain never go above this level (a review question took 20 minutes at level 3).
 ROLE_MAX = {"reviewer": 2, "merger": 2, "reporter": 1, "checker": 2,
             # level 4 is only for the architect: with heavy's +1 every worker and solver ran at 32k per request
-            "worker": 3, "solver": 3, "tester": 3, "breaker": 3, "distinguisher": 3, "referee": 2, "arbiter": 2}
+            "worker": 3, "solver": 3, "tester": 3, "coder": 3, "breaker": 3, "distinguisher": 3, "referee": 2, "arbiter": 2}
 # Profiles: which roles a job uses, the most breaker rounds, and a shift added to every assessed thinking level.
 PROFILES = {
     "heavy":     {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1},
@@ -884,7 +884,17 @@ class Run:
             self.phase_review()
             return
         if self.plan.get("baseline"):
-            self.log("baseline profile: one solver with the basic test only")
+            # the plain single agent: one coder does the whole task, as a user would ask OpenCode directly
+            msg = f"Do the task in {self.cfg['task']} completely. Verification command: {self.cfg['basic_test']}"
+            self.log("baseline profile: one coder does the whole task")
+            self.call("coder", self.work, msg, "coder", level=self.assess("coder", msg, "coder"))
+            self.stage()
+            git(self.work, "commit", "-qm", "mihenk: coder")
+            p, t_, fails = self.score(self.work)
+            self.external_score(self.work, "final")
+            self.log(f"final {p}/{t_}, open failures {len(fails)}")
+            self.final_report(p, t_, fails)
+            return
         tester = self.plan.get("tester", True)
         solvers = int(self.plan.get("solvers", 2)) > 0
         if tester and solvers and len(self.homes) > 1:
