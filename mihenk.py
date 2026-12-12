@@ -574,6 +574,10 @@ class Run:
             self.log(f"solver {name} reused from cache {cache.name}")
             return
         self.call("solver", d, msg, f"solver {name}", level=level, slot=slot)
+        # only a solution that builds and passes the basic test is worth reusing
+        if self.score(d, [("basic", self.cfg["basic_test"])])[2]:
+            self.log(f"solver {name} does not pass the basic test; not cached")
+            return
         cache.mkdir(parents=True, exist_ok=True)
         for f in files:
             if (d / f).exists():
