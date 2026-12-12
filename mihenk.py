@@ -153,7 +153,8 @@ class Run:
         cfg_path = Path(args.config) if args.config else self.project / "mihenk.json"
         self.cfg = json.loads(cfg_path.read_text())
         self.cfg.setdefault("task", "TASK.md")
-        self.cfg.setdefault("model", "masaustu/qwen4#low")
+        self.cfg.setdefault("model", "masaustu/qwen4-par#low")
+        self.cfg.setdefault("parallel", 3)   # requests the model server takes at once (qwen4-par: 3)
         self.cfg.setdefault("tester_file", "test_mihenk.c")
         self.cfg.setdefault("model_file", "model_mihenk.c")
         self.cfg.setdefault("breaker_glob", "breaker_*.c")
@@ -168,7 +169,9 @@ class Run:
         self.score_cmd = args.score_cmd
         self.use_cache = not getattr(args, "no_cache", False)
         self.budgets = not getattr(args, "no_budget", False)
-        self.proxy = None
+        self.proxies = []    # one per slot
+        self.homes = []      # one OpenCode home per slot
+        self.lock = threading.Lock()
         self.cache_root = Path.home() / "mihenk-runs" / "cache"
         self.t0 = time.time()
         self.attempts = {}   # bug key -> number of worker attempts
@@ -186,11 +189,12 @@ class Run:
     # ---------- logging ----------
     def log(self, msg, **data):
         line = f"{time.strftime('%H:%M:%S')} [{int((time.time() - self.t0) / 60):3d} min] {msg}"
-        print(line, flush=True)
-        with open(self.dir / "log.txt", "a") as f:
-            f.write(line + "\n")
-        with open(self.dir / "events.jsonl", "a") as f:
-            f.write(json.dumps({"t": round(time.time() - self.t0), "msg": msg, **data}) + "\n")
+        with self.lock:
+            print(line, flush=True)
+            with open(self.dir / "log.txt", "a") as f:
+                f.write(line + "\n")
+            with open(self.dir / "events.jsonl", "a") as f:
+                f.write(json.dumps({"t": round(time.time() - self.t0), "msg": msg, **data}) + "\n")
 
     def minutes_left(self):
         return (self.deadline - time.time()) / 60
@@ -198,32 +202,73 @@ class Run:
     # ---------- setup ----------
     def setup(self):
         self.dir.mkdir(parents=True, exist_ok=True)
-        cfg_dir = self.home / ".config" / "opencode"
-        (cfg_dir / "agents").mkdir(parents=True, exist_ok=True)
         user_cfg = Path.home() / ".config" / "opencode" / "opencode.jsonc"
-        if user_cfg.exists():
-            text = user_cfg.read_text()
-            i = text.index("{") + 1
-            deny = '\n  "permissions": [{"action": "websearch", "resource": "*", "effect": "deny"}],'
-            text = text[:i] + deny + text[i:]
-            m = re.search(r'"baseURL"\s*:\s*"([^"]+)"', text)
-            if m and self.budgets:
-                self.proxy = BudgetProxy(m.group(1))
-                text = text.replace(m.group(0), f'"baseURL": "http://127.0.0.1:{self.proxy.port}/v1"', 1)
-            (cfg_dir / "opencode.jsonc").write_text(text)
+        text = user_cfg.read_text() if user_cfg.exists() else "{}"
+        i = text.index("{") + 1
+        deny = '\n  "permissions": [{"action": "websearch", "resource": "*", "effect": "deny"}],'
+        text = text[:i] + deny + text[i:]
+        text = self.ensure_model(text)
+        base = re.search(r'"baseURL"\s*:\s*"([^"]+)"', text)
+        slots = max(1, int(self.cfg.get("parallel", 1)))
+        for k in range(slots):
+            home = self.dir / ("home" if k == 0 else f"home{k}")
+            cfg_dir = home / ".config" / "opencode"
+            (cfg_dir / "agents").mkdir(parents=True, exist_ok=True)
+            slot_text = text
+            if base and self.budgets:
+                proxy = BudgetProxy(base.group(1))
+                self.proxies.append(proxy)
+                slot_text = text.replace(base.group(0), f'"baseURL": "http://127.0.0.1:{proxy.port}/v1"', 1)
+            (cfg_dir / "opencode.jsonc").write_text(slot_text)
+            self.install_agents(cfg_dir / "agents")
+            cache = Path.home() / ".cache" / "opencode"
+            if cache.exists() and not (home / ".cache" / "opencode").exists():
+                (home / ".cache").mkdir(parents=True, exist_ok=True)
+                shutil.copytree(cache, home / ".cache" / "opencode", symlinks=True)
+            self.homes.append(home)
+        self.home = self.homes[0]
+        self.make_workspace(self.work)
+        self.log("setup", run_dir=str(self.dir), project=str(self.project), model=self.cfg["model"], slots=slots)
+
+    def ensure_model(self, text):
+        """If the run's model (provider/name) is not declared in the OpenCode config, declare it as a copy of
+        the provider's first model entry, so a server-side alias such as qwen4-par needs no change to the user's
+        own configuration."""
+        prov, _, rest = self.cfg["model"].partition("/")
+        name = rest.split("#")[0]
+        if f'"{name}"' in text:
+            return text
+        m = re.search(r'"' + re.escape(prov) + r'"\s*:\s*\{.*?"models"\s*:\s*\{', text, re.S)
+        if not m:
+            return text
+        entry = (f'\n        "{name}": {{"name": "{name} (mihenk)", '
+                 f'"limit": {{"context": 131072, "output": 65536}}}},')
+        return text[:m.end()] + entry + text[m.end():]
+
+    def install_agents(self, dest):
         for f in self.agents.glob("mihenk-*.md"):
             text = f.read_text()
             if f.stem in ("mihenk-tester", "mihenk-referee"):
                 # these roles judge the specification, never the solution
                 deny = "".join(f'  - action: read\n    resource: "{e}"\n    effect: deny\n' for e in self.cfg["editable"])
-                end = text.index("\n---", 3)
-                text = text[:end] + "\n" + deny.rstrip("\n") + text[end:]
-            (cfg_dir / "agents" / f.name).write_text(text)
-        cache = Path.home() / ".cache" / "opencode"
-        if cache.exists() and not (self.home / ".cache" / "opencode").exists():
-            shutil.copytree(cache, self.home / ".cache" / "opencode", symlinks=True)
-        self.make_workspace(self.work)
-        self.log("setup", run_dir=str(self.dir), project=str(self.project))
+                end_fm = text.index("\n---", 3)
+                text = text[:end_fm] + "\n" + deny.rstrip("\n") + text[end_fm:]
+            (dest / f.name).write_text(text)
+
+    def parallel(self, jobs):
+        """Run jobs at the same time, one slot each. jobs: list of (function, kwargs); each function takes slot=."""
+        if len(self.homes) < 2 or len(jobs) < 2:
+            return [fn(slot=0, **kw) for fn, kw in jobs]
+        results = [None] * len(jobs)
+        threads = []
+        for n, (fn, kw) in enumerate(jobs):
+            def run(n=n, fn=fn, kw=kw):
+                results[n] = fn(slot=n % len(self.homes), **kw)
+            threads.append(threading.Thread(target=run))
+            threads[-1].start()
+        for th in threads:
+            th.join()
+        return results
 
     def make_workspace(self, path):
         shutil.copytree(self.project, path, ignore=shutil.ignore_patterns("mihenk.json", ".git"))
@@ -241,7 +286,7 @@ class Run:
         keeps its raised level."""
         if key in self.level:
             return self.level[key]
-        if not self.proxy:
+        if not self.proxies:
             return ROLE_START.get(role, 1)
         out = self.call("assessor", self.work, f"Role: {role}\nJob:\n{message[:6000]}", f"assess {key}", level=0)
         m = re.search(r"LEVEL:\s*([0-4])", out)
@@ -255,22 +300,24 @@ class Run:
         self.level[key] = min(self.level.get(key, 1) + 1, len(BUDGET_LEVELS) - 1)
         self.log(f"{key}: thinking level raised to {self.level[key]}")
 
-    def call(self, role, workdir, message, title, level=None):
+    def call(self, role, workdir, message, title, level=None, slot=0):
         """Run one role with OpenCode in a fresh session at a thinking level. Returns the role's whole output."""
         if level is None:
             level = ROLE_START.get(role, 1)
         if role not in ("assessor", "planner"):
             level += self.plan.get("level_shift", 0)
         level = max(ROLE_MIN.get(role, 0), min(level, len(BUDGET_LEVELS) - 1))
-        if self.proxy:
-            self.proxy.budget = BUDGET_LEVELS[level]
-            before = dict(self.proxy.usage)
+        proxy = self.proxies[slot] if self.proxies else None
+        home = self.homes[slot] if self.homes else self.home
+        if proxy:
+            proxy.budget = BUDGET_LEVELS[level]
+            before = dict(proxy.usage)
         minutes = min(ROLE_TIMEOUT[role], max(1, self.minutes_left()))
         cmd = ["opencode", "run", "--standalone", "--auto", "--agent", f"mihenk-{role}",
                "-m", self.cfg["model"], "--title", title, message]
-        env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8", "TERM": "dumb"}
+        env = {"HOME": str(home), "PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8", "TERM": "dumb"}
         if self.sandbox:
-            cmd = self.bwrap(workdir) + cmd
+            cmd = self.bwrap(workdir, home) + cmd
             env["HOME"] = "/home/mihenk"
             cwd = None
         else:
@@ -284,11 +331,11 @@ class Run:
             out = ANSI.sub("", (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""))
             out += f"\n[mihenk: {role} stopped after {minutes:.0f} minutes]"
         (self.dir / "reports").mkdir(exist_ok=True)
-        name = f"{int(time.time() - self.t0):06d}-{role}.txt"
+        name = f"{int(time.time() - self.t0):06d}-{role}-s{slot}.txt"
         (self.dir / "reports" / name).write_text(out)
         used = ""
-        if self.proxy:
-            d = {k: self.proxy.usage[k] - before[k] for k in before}
+        if proxy:
+            d = {k: proxy.usage[k] - before[k] for k in before}
             used = (f", level {level} ({BUDGET_LEVELS[level]} tokens), {d['requests']} requests, "
                     f"thinking {d['reasoning']}, output {d['completion']}")
         self.log(f"{role} done in {(time.time() - t) / 60:.1f} min{used}", report=out[-600:])
@@ -296,11 +343,12 @@ class Run:
             f.unlink()  # the referee's scratch programs never enter the project
         return out
 
-    def bwrap(self, workdir):
+    def bwrap(self, workdir, home=None):
+        home = home or self.home
         return ["bwrap", "--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev",
                 "--proc", "/proc", "--tmpfs", "/home", "--tmpfs", "/tmp",
                 *(["--tmpfs", "/data"] if Path("/data").exists() else []),
-                "--bind", str(self.home), "/home/mihenk",
+                "--bind", str(home), "/home/mihenk",
                 *(["--ro-bind", str(Path.home() / ".opencode"), "/home/mihenk/.opencode"]
                   if (Path.home() / ".opencode").exists() else []),
                 "--bind", str(workdir), "/home/mihenk/proje", "--chdir", "/home/mihenk/proje",
@@ -359,13 +407,17 @@ class Run:
         self.log(f"external score ({label}): {(p.stdout.strip().splitlines() or ['?'])[-1]}")
 
     # ---------- phases ----------
+    def weights_id(self):
+        """The model for cache keys: a parallel alias (name-par) serves the same weights as name."""
+        return re.sub(r"-par(?=#|$)", "", self.cfg["model"])
+
     def tester_key(self, message):
         """Everything the tester's output depends on: its role file, the job message, the model,
         and every project file it can see (the editable files are still stubs at this point)."""
         h = hashlib.sha256()
         h.update((self.agents / "mihenk-tester.md").read_bytes())
         h.update(message.encode())
-        h.update(self.cfg["model"].encode())
+        h.update(self.weights_id().encode())
         for f in sorted(self.project.rglob("*")):
             if f.is_file() and f.name != "mihenk.json":
                 h.update(str(f.relative_to(self.project)).encode())
@@ -411,9 +463,9 @@ class Run:
         """Profile review: two independent reviewers answer, a merger checks their disagreements."""
         q = self.task_text()
         lvl = self.assess("reviewer", q, "review")
-        for name in ("a", "b"):
-            self.call("reviewer", self.work,
-                      f"Question:\n{q}\n\nWrite your answer to `.mihenk/review-{name}.md`.", f"reviewer {name}", level=lvl)
+        self.parallel([(self.call, {"role": "reviewer", "workdir": self.work, "level": lvl, "title": f"reviewer {n}",
+                                    "message": f"Question:\n{q}\n\nWrite your answer to `.mihenk/review-{n}.md`."})
+                       for n in ("a", "b")])
         self.call("merger", self.work, f"Question:\n{q}", "merger", level=lvl)
         ans = self.work / ".mihenk" / "answer.md"
         if ans.exists():
@@ -422,7 +474,7 @@ class Run:
         else:
             self.log("the merger wrote no answer")
 
-    def phase_tester(self):
+    def phase_tester(self, slot=0, level=None):
         f, m = self.cfg["tester_file"], self.cfg["model_file"]
         model_cmd = self.model_cmd()
         if self.existing_code():
@@ -444,7 +496,8 @@ class Run:
                 shutil.copy(cache / m, self.work / m)
             self.log(f"tester reused from cache {cache.name} (same role file, task, model and job)")
         else:
-            self.call("tester", self.work, message, "tester", level=self.assess("tester", message, "tester"))
+            self.call("tester", self.work, message, "tester",
+                      level=level if level is not None else self.assess("tester", message, "tester"), slot=slot)
             if (self.work / f).exists() and ((self.work / m).exists() or not need_model):
                 cache.mkdir(parents=True, exist_ok=True)
                 shutil.copy(self.work / f, cache / f)
@@ -458,9 +511,7 @@ class Run:
         else:
             p_, t_, fails = self.score(self.work, [("tester", self.test_cmd(f))])
             self.log(f"tester test on the current code: {p_}/{t_}, failing {[k for k, _ in fails][:8]}")
-            git(self.work, "add", "-A")
-            git(self.work, "commit", "-qm", "mihenk: tester")
-        git(self.work, "add", "-A")
+        git(self.work, "add", "-A", "--", f)
         git(self.work, "commit", "-qm", "mihenk: tester")
 
     def solver_key(self, message, slot):
@@ -469,7 +520,7 @@ class Run:
         h = hashlib.sha256()
         h.update((self.agents / "mihenk-solver.md").read_bytes())
         h.update(message.encode())
-        h.update(self.cfg["model"].encode())
+        h.update(self.weights_id().encode())
         h.update(slot.encode())
         for f in sorted(self.work.rglob("*")):
             rel = f.relative_to(self.work)
@@ -478,32 +529,56 @@ class Run:
                 h.update(f.read_bytes())
         return h.hexdigest()[:16]
 
-    def phase_solvers(self):
+    def solver_message(self):
         tests_txt = "\n".join(f"- {c}" for _, c in self.collect_tests(self.work))
-        msg = (f"Write the solution in: {', '.join(self.cfg['editable'])}.\n"
-               f"Basic test: {self.cfg['basic_test']}\n"
-               f"Other tests you may run:\n{tests_txt}")
-        results = []
-        for name in ("a", "b")[:max(1, int(self.plan.get("solvers", 2)))]:
+        return (f"Write the solution in: {', '.join(self.cfg['editable'])}.\n"
+                f"Basic test: {self.cfg['basic_test']}\n"
+                f"Other tests you may run:\n{tests_txt}")
+
+    def prepare_solvers(self):
+        """Copies of the project for each solver, made before the tester writes, so solvers stay independent."""
+        names = ("a", "b")[:max(1, int(self.plan.get("solvers", 2)))]
+        for name in names:
             d = self.dir / f"sol_{name}"
             if d.exists():
                 shutil.rmtree(d)
             shutil.copytree(self.work, d)
-            cache = self.cache_root / f"solver-{self.solver_key(msg, name)}"
-            files = list(self.cfg["editable"]) + [".mihenk/solution-notes.md"]
-            if self.use_cache and all((cache / Path(f).name).exists() for f in self.cfg["editable"]):
-                for f in files:
-                    if (cache / Path(f).name).exists():
-                        shutil.copy(cache / Path(f).name, d / f)
-                self.log(f"solver {name} reused from cache {cache.name}")
-            else:
-                self.call("solver", d, msg, f"solver {name}", level=self.assess("solver", msg, "solver"))
-                cache.mkdir(parents=True, exist_ok=True)
-                for f in files:
-                    if (d / f).exists():
-                        shutil.copy(d / f, cache / Path(f).name)
-            p, t, _ = self.score(d)
-            self.log(f"solver {name}: {p}/{t}")
+        return names
+
+    def run_solver(self, name, msg, level, slot=0):
+        d = self.dir / f"sol_{name}"
+        cache = self.cache_root / f"solver-{self.solver_key(msg, name)}"
+        files = list(self.cfg["editable"]) + [".mihenk/solution-notes.md"]
+        if self.use_cache and all((cache / Path(f).name).exists() for f in self.cfg["editable"]):
+            for f in files:
+                if (cache / Path(f).name).exists():
+                    shutil.copy(cache / Path(f).name, d / f)
+            self.log(f"solver {name} reused from cache {cache.name}")
+            return
+        self.call("solver", d, msg, f"solver {name}", level=level, slot=slot)
+        cache.mkdir(parents=True, exist_ok=True)
+        for f in files:
+            if (d / f).exists():
+                shutil.copy(d / f, cache / Path(f).name)
+
+    def phase_solvers(self, names=None, msg=None):
+        """Run the solvers (unless already run) and keep the better solution."""
+        if names is None:
+            names = self.prepare_solvers()
+            msg = self.solver_message()
+            lvl = self.assess("solver", msg, "solver")
+            self.parallel([(self.run_solver, {"name": n, "msg": msg, "level": lvl}) for n in names])
+        self.evaluate_solvers(names)
+
+    def evaluate_solvers(self, names):
+        tf = self.work / self.cfg["tester_file"]
+        results = []
+        for name in names:
+            d = self.dir / f"sol_{name}"
+            if tf.exists():
+                shutil.copy(tf, d / tf.name)   # every solution is judged by the same tests
+            p, t_, _ = self.score(d)
+            self.log(f"solver {name}: {p}/{t_}")
             self.external_score(d, f"solver {name}")
             results.append((p, name, d))
         best = max(results)
@@ -778,10 +853,22 @@ class Run:
             return
         if self.plan.get("baseline"):
             self.log("baseline profile: one solver with the basic test only")
-        if self.plan.get("tester", True):
-            self.phase_tester()
-        if int(self.plan.get("solvers", 2)) > 0:
-            self.phase_solvers()
+        tester = self.plan.get("tester", True)
+        solvers = int(self.plan.get("solvers", 2)) > 0
+        if tester and solvers and len(self.homes) > 1:
+            # independent work at the same time: the solvers start from the specification and the basic test
+            names = self.prepare_solvers()
+            msg = self.solver_message()
+            lvl_s = self.assess("solver", msg, "solver")
+            jobs = [(self.phase_tester, {})] + [(self.run_solver, {"name": n, "msg": msg, "level": lvl_s}) for n in names]
+            self.log(f"tester and {len(names)} solver(s) run at the same time")
+            self.parallel(jobs)
+            self.phase_solvers(names=names, msg=msg)
+        else:
+            if tester:
+                self.phase_tester()
+            if solvers:
+                self.phase_solvers()
         self.loop()
         p, t, fails = self.score(self.work)
         self.external_score(self.work, "final")

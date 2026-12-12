@@ -5,5 +5,5 @@
   "test_template": "cc -std=c11 -Wall -Wextra -O2 kv.c flash_sim.c {file} -o {bin} && ./{bin}",
   "extra_tests": [["ram", "cc -std=c11 -O2 -c kv.c -o kv.o && size kv.o | awk 'NR==2{ if ($2+$3 > 2048) { print \"RAM \" $2+$3 \" > 2048\"; exit 1 } }'"]],
   "ignore": ["test_basic", "test_mihenk", "breaker_*", "!breaker_*.c", "kv_stress"],
-  "model": "masaustu/qwen4#low"
+  "model": "masaustu/qwen4-par#low"
 }

@@ -58,7 +58,7 @@ The project directory holds the task, the interface files and a `mihenk.json`:
   "editable": ["kv.c"],
   "basic_test": "make test",
   "test_template": "cc -std=c11 -Wall -Wextra -O2 kv.c flash_sim.c {file} -o {bin} && ./{bin}",
-  "model": "masaustu/qwen4#low"
+  "model": "masaustu/qwen4-par#low"
 }
 ```
 
