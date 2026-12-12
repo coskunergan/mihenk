@@ -49,6 +49,8 @@ ROLE_START = {"tester": 2, "solver": 2, "worker": 2, "breaker": 1, "architect": 
               "reporter": 0}
 # Roles that write code never go below this level: on Qwen4 a 4k thinking budget was measured too short for coding.
 ROLE_MIN = {"tester": 2, "solver": 2, "worker": 1, "distinguisher": 1}
+# Roles that only read and explain never go above this level (a review question took 20 minutes at level 3).
+ROLE_MAX = {"reviewer": 2, "merger": 2, "reporter": 1, "checker": 2}
 # Profiles: which roles a job uses, the most breaker rounds, and a shift added to every assessed thinking level.
 PROFILES = {
     "heavy":     {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1},
@@ -306,7 +308,7 @@ class Run:
             level = ROLE_START.get(role, 1)
         if role not in ("assessor", "planner"):
             level += self.plan.get("level_shift", 0)
-        level = max(ROLE_MIN.get(role, 0), min(level, len(BUDGET_LEVELS) - 1))
+        level = max(ROLE_MIN.get(role, 0), min(level, ROLE_MAX.get(role, len(BUDGET_LEVELS) - 1)))
         proxy = self.proxies[slot] if self.proxies else None
         home = self.homes[slot] if self.homes else self.home
         if proxy:

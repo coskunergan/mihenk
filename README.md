@@ -79,7 +79,15 @@ Results so far. One run each, Qwen4-35B-A3B at 4 bit, local, single prompt, isol
 | GVS v1 (paper-style scaffold) | 28 / 38 | 89 min |
 | GVS v2 (previous agents), effort low | 20 / 38 (stopped) | 306 min |
 
-So far the multi-agent runs score **below** the single agent. Mihenk's planned changes are a response to that (see the plan).
+Small end-to-end tests of the current Mihenk (known answers, Qwen4 4-bit with thinking budgets):
+
+| Test | Profile | Result | Time |
+|---|---|---|---|
+| fix a planted bug in `kv_del` (hidden test 31/38 before) | medium (chosen by the planner) | hidden test 38/38 | 10 min, of which the tester 9 |
+| explain how `kv_commit` survives a power cut | review | correct, cited answer in Turkish; the merger corrected errors of both reviewers | 20 min |
+| tell the reference solution from a GC bug the tester's test missed | distinguisher + arbiter | found the difference, arbiter chose the reference | 8 min |
+
+So far the earlier multi-agent runs scored **below** the single agent. Mihenk's planned changes are a response to that (see the plan).
 
 ## Credits
 
