@@ -1023,8 +1023,9 @@ class Run:
             self.log(f"giving up on {key}")
             return
         extra = " Apply the design change in .mihenk/design-change.md." if design.exists() and n >= 2 else ""
-        b_pass, b_total = before if before else self.score(self.work)[:2]
+        b_pass, b_total, b_fails = self.score(self.work)
         before = b_total - b_pass          # failing checks; the number of checks can change with the code
+        before_rules = {k for k, _ in b_fails}
         job = (f"Fix this bug.{extra}\n{text}\n\n"
                f"Finish criterion: the failure above no longer appears.\n"
                f"Also run every test command, nothing else may break:\n{tests_txt}")
@@ -1038,7 +1039,12 @@ class Run:
         after = total2 - a_pass
         changed = bool(git(self.work, "status", "--porcelain", "--", *self.cfg["editable"]).strip())
         no_test = key.startswith(("probe:", "goal"))
-        if after < before or (no_test and changed and after <= before):
+        new_rules = {k for k, _ in fails} - before_rules
+        if new_rules:
+            # one rule can fail thousands of checks, so a fix of it could hide a regression elsewhere:
+            # a rule that passed before must still pass
+            self.log(f"regression: {sorted(new_rules)[:5]} failed after the change but not before")
+        if not new_rules and (after < before or (no_test and changed and after <= before)):
             self.stage()
             git(self.work, "commit", "-qm", f"mihenk: fix {key} ({a_pass}/{total2}, {after} failing)")
             self.log(f"accepted: failing checks {before} -> {after} ({a_pass}/{total2} pass)")
@@ -1049,7 +1055,7 @@ class Run:
                     design.unlink()
         else:
             git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
-            self.log(f"reverted: failing checks {before} -> {after}")
+            self.log(f"reverted: failing checks {before} -> {after}" + (" (regression)" if new_rules else ""))
             self.raise_level(key)
         if re.search(r"contradict|not required by the spec|specification does not", report, re.I) \
                 and key not in self.validated and not self.validate(key, text):

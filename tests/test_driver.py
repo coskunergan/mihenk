@@ -216,6 +216,22 @@ class FixTests(unittest.TestCase):
             r.fix("basic", "bug", "- sh basic.sh")
             self.assertIn("PASSED 90/100", (r.work / "sol.sh").read_text())
 
+    def test_a_fix_that_breaks_another_rule_is_reverted(self):
+        """Fewer failing checks in total, but a rule that passed before now fails: a hidden regression."""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "basic.sh").write_text("sh sol.sh\n")
+            (r.work / "sol.sh").write_text("for i in $(seq 1 50); do echo 'FAILED: R16 x'; done; echo 'PASSED 50/100'\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "base")
+
+            def trade(w, msg):
+                (w / "sol.sh").write_text("echo 'FAILED: R5 y'; echo 'PASSED 99/100'\n")
+            r.call = Fake(r, {"worker": trade})
+            r.assess = lambda *a, **k: 1
+            r.fix("basic:R16", "bug", "- sh basic.sh")
+            self.assertIn("R16", (r.work / "sol.sh").read_text(), "the change that broke R5 must be undone")
+
     def test_worker_scratch_files_stay_out_of_commits(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp)
