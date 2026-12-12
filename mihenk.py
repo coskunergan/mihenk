@@ -238,6 +238,21 @@ class Run:
         git(self.work, "add", "-A")
         git(self.work, "commit", "-qm", "mihenk: tester")
 
+    def solver_key(self, message, slot):
+        """A solver's output depends on its role file, the job message, the model, the project files,
+        the tester's test and its slot (a or b: two independent runs)."""
+        h = hashlib.sha256()
+        h.update((self.agents / "mihenk-solver.md").read_bytes())
+        h.update(message.encode())
+        h.update(self.cfg["model"].encode())
+        h.update(slot.encode())
+        for f in sorted(self.work.rglob("*")):
+            rel = f.relative_to(self.work)
+            if f.is_file() and rel.parts[0] not in (".git", ".mihenk") and str(rel) not in self.cfg["editable"]:
+                h.update(str(rel).encode())
+                h.update(f.read_bytes())
+        return h.hexdigest()[:16]
+
     def phase_solvers(self):
         tests_txt = "\n".join(f"- {c}" for _, c in self.collect_tests(self.work))
         msg = (f"Write the solution in: {', '.join(self.cfg['editable'])}.\n"
@@ -249,7 +264,19 @@ class Run:
             if d.exists():
                 shutil.rmtree(d)
             shutil.copytree(self.work, d)
-            self.call("solver", d, msg, f"solver {name}")
+            cache = self.cache_root / f"solver-{self.solver_key(msg, name)}"
+            files = list(self.cfg["editable"]) + [".mihenk/solution-notes.md"]
+            if self.use_cache and all((cache / Path(f).name).exists() for f in self.cfg["editable"]):
+                for f in files:
+                    if (cache / Path(f).name).exists():
+                        shutil.copy(cache / Path(f).name, d / f)
+                self.log(f"solver {name} reused from cache {cache.name}")
+            else:
+                self.call("solver", d, msg, f"solver {name}")
+                cache.mkdir(parents=True, exist_ok=True)
+                for f in files:
+                    if (d / f).exists():
+                        shutil.copy(d / f, cache / Path(f).name)
             p, t, _ = self.score(d)
             self.log(f"solver {name}: {p}/{t}")
             self.external_score(d, f"solver {name}")
