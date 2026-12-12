@@ -48,6 +48,11 @@ ROLE_START = {"tester": 2, "solver": 2, "worker": 2, "breaker": 1, "architect": 
               "planner": 0, "distinguisher": 2, "arbiter": 1, "checker": 1, "reviewer": 1, "merger": 1,
               "reporter": 0}
 # Roles that write code never go below this level: on Qwen4 a 4k thinking budget was measured too short for coding.
+# A job's total thinking across all its requests is capped at JOB_FACTOR x its per-request budget. After that every
+# request of the job gets FLOOR_BUDGET, so the role stops deliberating and writes, runs and tests instead.
+# Measured: a solver at 32k per request thought 183k tokens in 14 requests and ran out of time with half a file.
+JOB_FACTOR = 4
+FLOOR_BUDGET = 1000
 ROLE_MIN = {"tester": 2, "solver": 2, "worker": 1, "distinguisher": 1}
 # Roles that only read and explain never go above this level (a review question took 20 minutes at level 3).
 ROLE_MAX = {"reviewer": 2, "merger": 2, "reporter": 1, "checker": 2}
@@ -72,6 +77,8 @@ class BudgetProxy:
         u = urllib.parse.urlparse(upstream)
         self.host, self.port_up = u.hostname, u.port or 80
         self.budget = None
+        self.job_cap = None      # total thinking allowed for the current job
+        self.job_used = 0
         self.usage = {"requests": 0, "reasoning": 0, "completion": 0, "prompt": 0}
         proxy = self
 
@@ -119,7 +126,10 @@ class BudgetProxy:
                 if proxy.budget and self.path.endswith("/chat/completions"):
                     try:
                         j = json.loads(body)
-                        j["reasoning"] = {"max_tokens": proxy.budget}
+                        b = proxy.budget
+                        if proxy.job_cap is not None and proxy.job_used >= proxy.job_cap:
+                            b = min(b, FLOOR_BUDGET)
+                        j["reasoning"] = {"max_tokens": b}
                         body = json.dumps(j).encode()
                     except ValueError:
                         pass
@@ -146,7 +156,9 @@ class BudgetProxy:
             self.usage["requests"] += 1
             self.usage["prompt"] += u.get("prompt_tokens", 0)
             self.usage["completion"] += u.get("completion_tokens", 0)
-            self.usage["reasoning"] += (u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+            r = (u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+            self.usage["reasoning"] += r
+            self.job_used += r
 
 
 class Run:
@@ -313,6 +325,8 @@ class Run:
         home = self.homes[slot] if self.homes else self.home
         if proxy:
             proxy.budget = BUDGET_LEVELS[level]
+            proxy.job_cap = JOB_FACTOR * BUDGET_LEVELS[level]
+            proxy.job_used = 0
             before = dict(proxy.usage)
         minutes = min(ROLE_TIMEOUT[role], max(1, self.minutes_left()))
         cmd = ["opencode", "run", "--standalone", "--auto", "--agent", f"mihenk-{role}",
@@ -338,7 +352,9 @@ class Run:
         used = ""
         if proxy:
             d = {k: proxy.usage[k] - before[k] for k in before}
-            used = (f", level {level} ({BUDGET_LEVELS[level]} tokens), {d['requests']} requests, "
+            capped = " (job cap reached)" if proxy.job_used >= proxy.job_cap else ""
+            used = (f", level {level} ({BUDGET_LEVELS[level]} tokens/request, {proxy.job_cap} per job{capped}), "
+                    f"{d['requests']} requests, "
                     f"thinking {d['reasoning']}, output {d['completion']}")
         self.log(f"{role} done in {(time.time() - t) / 60:.1f} min{used}", report=out[-600:])
         for f in Path(workdir).glob("referee_*"):

@@ -22,9 +22,9 @@ Levels:
 - 1: local. One function, the cause is visible in the failure output.
 - 2: moderate. Several functions, or the cause must be found first, or a new module of ordinary size.
 - 3: hard. Interaction between rules (for example faults, limits and ordering together), a resource limit that must be proven with numbers, or a design change.
-- 4: very hard. Several hard rules at once with no clear approach; a wrong decision would be expensive.
+- 4: exceptional. Use only for a single focused decision (for example one design question) that resisted earlier attempts. Never for writing a whole module or a long job: long jobs think in many requests, and the per-request budget adds up.
 
-Thinking is cheap compared with a wrong result, but each level costs about three times the one below it. When in doubt between two levels, pick the higher one only if the job involves faults, limits or a design decision.
+Each level doubles the thinking per request, and a job makes many requests. A whole new module is level 2 or 3, not 4. When in doubt between two levels, pick the higher one only if the job involves faults, limits or a design decision.
 
 Read the job message. You may glance at one or two files if the job names them, but keep it short.
 
