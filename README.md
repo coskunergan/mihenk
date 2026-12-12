@@ -2,13 +2,21 @@
 
 *Mihenk* (Turkish: touchstone, the stone used to test whether gold is real).
 
-A harness for [OpenCode](https://opencode.ai) that tests the code a **local** LLM says is "done". The first target is embedded C: power-fail-safe storage on NOR flash.
+A harness that tests the code a **local** LLM says is "done". A Python script runs the loop; each role runs as an [OpenCode](https://opencode.ai) agent on a local model. The first target is embedded C: power-fail-safe storage on NOR flash.
 
 > **Status: work in progress.** Each role is being tested on small tasks with known answers before full runs; Mihenk has not been measured end to end yet. Plan: [docs/PLAN.tr.md](docs/PLAN.tr.md) (Turkish), section 9.
 
 ## How it works
 
-The loop is run by a script, not by an LLM manager. The script calls each role with `opencode run --agent <role>`, runs the tests itself, and decides from test results. It commits a change only if more tests pass, and reverts it if fewer pass. The roles do work; they do not make decisions.
+Three layers:
+
+| Layer | What | Job |
+|---|---|---|
+| Control | `mihenk.py` (Python, standard library) | Picks the profile through the planner, calls the roles in order or in parallel, runs the tests, commits or reverts, applies the thinking budgets. All decisions are made here. |
+| Agent runtime | OpenCode, `opencode run --agent mihenk-<role>` | Runs one role in a fresh session with its tools (read, edit, shell) and permissions. OpenCode's own subagents and manager agents are not used. |
+| Model | a local model behind an OpenAI-compatible server (here Qwen4-35B-A3B on Radiance via llama-swap) | Thinks and writes. |
+
+The loop is run by the script, not by an LLM manager. It commits a change only if more tests pass, and reverts it if fewer pass. The roles do work; they do not make decisions. Only one function of the script starts the agent runtime, so another runtime could replace OpenCode; the role files would have to be adapted.
 
 **Profiles.** A planner reads the task and picks a profile (`--profile` overrides it):
 
