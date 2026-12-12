@@ -524,7 +524,8 @@ class Run:
     def phase_tester(self, slot=0, level=None):
         f, m = self.cfg["tester_file"], self.cfg["model_file"]
         model_cmd = self.model_cmd()
-        if self.existing_code():
+        need_model = not self.existing_code()
+        if not need_model:
             # a change to existing code: test the requested behaviour, no full model of the whole module
             message = (f"The code already exists. The task describes a change or a bug. Write a test into `{f}` that checks "
                        f"exactly the behaviour the task asks for, plus the nearby behaviour that must not change. "
@@ -537,36 +538,45 @@ class Run:
                        f"The test is built and run against the solution with: {self.test_cmd(f)}\n"
                        f"Prove it against your model with: {model_cmd}")
         cache = self.cache_root / f"tester-{self.tester_key(message)}"
-        need_model = not self.existing_code()
         extras = [self.cfg["harness_file"], ".mihenk/coverage.md"]
-        if self.use_cache and (cache / f).exists() and ((cache / m).exists() or not need_model):
-            shutil.copy(cache / f, self.work / f)
-            if (cache / m).exists() and need_model:
-                shutil.copy(cache / m, self.work / m)
-            for e in extras:
-                if (cache / Path(e).name).exists():
-                    shutil.copy(cache / Path(e).name, self.work / e)
+        cached = self.use_cache and (cache / f).exists() and ((cache / m).exists() or not need_model)
+        if cached:
+            for x in [f, m] + extras:
+                if (cache / Path(x).name).exists():
+                    shutil.copy(cache / Path(x).name, self.work / x)
             self.log(f"tester reused from cache {cache.name} (same role file, task, model and job)")
         else:
-            self.call("tester", self.work, message, "tester",
-                      level=level if level is not None else self.assess("tester", message, "tester", slot=slot),
-                      slot=slot)
-            if (self.work / f).exists() and ((self.work / m).exists() or not need_model):
-                cache.mkdir(parents=True, exist_ok=True)
-                shutil.copy(self.work / f, cache / f)
-                if (self.work / m).exists():
-                    shutil.copy(self.work / m, cache / m)
-                for e in extras:
-                    if (self.work / e).exists():
-                        shutil.copy(self.work / e, cache / Path(e).name)
+            lvl = level if level is not None else self.assess("tester", message, "tester", slot=slot)
+            self.call("tester", self.work, message, "tester", level=lvl, slot=slot)
         if not (self.work / f).exists():
             self.log("tester wrote no test file; continuing with the basic test only")
             return
         if need_model:
-            self.check_model()
+            # gate: the test must build and pass on the tester's own model before anything relies on it
+            ok, out = self.model_check()
+            tries = 0
+            while not ok and tries < 2 and not cached:
+                tries += 1
+                self.log(f"tester's test does not pass on its own model; back to the tester ({tries}/2)")
+                self.call("tester", self.work,
+                          f"Your test does not build or does not pass on your own model. Fix the test, the harness or the "
+                          f"model until it does; finish any part you left unfinished.\nCommand: {model_cmd}\n"
+                          f"Output (last lines):\n{out[-3000:]}", f"tester fix {tries}", level=lvl, slot=slot)
+                ok, out = self.model_check()
+            if not ok:
+                raise SystemExit("mihenk: the tester's test does not pass on its own model; the run cannot rely on it. "
+                                 f"Last output:\n{out[-1500:]}")
+            self.hide_model()
         else:
             p_, t_, fails = self.score(self.work, [("tester", self.test_cmd(f))])
             self.log(f"tester test on the current code: {p_}/{t_}, failing {[k for k, _ in fails][:8]}")
+        if not cached:   # only a proven result is worth reusing
+            cache.mkdir(parents=True, exist_ok=True)
+            for x in [f] + extras:
+                if (self.work / x).exists():
+                    shutil.copy(self.work / x, cache / Path(x).name)
+            if (self.dir / "private" / m).exists():
+                shutil.copy(self.dir / "private" / m, cache / m)
         git(self.work, "add", "-A", "--", *[x for x in (f, self.cfg["harness_file"]) if (self.work / x).exists()])
         git(self.work, "commit", "-qm", "mihenk: tester")
 
@@ -667,27 +677,32 @@ class Run:
         cmd = self.test_cmd(self.cfg["tester_file"])
         return cmd.replace(self.cfg["editable"][0], self.cfg["model_file"], 1)
 
-    def check_model(self):
-        """The test must pass on the tester's own model. Then the model leaves the project,
-        so that no solver can copy it."""
-        m = self.work / self.cfg["model_file"]
-        if not m.exists():
-            self.log("tester wrote no model file")
-            return
-        p = subprocess.run(self.model_cmd(), shell=True, cwd=self.work, capture_output=True, text=True,
-                           timeout=self.cfg["test_timeout"])
-        out = p.stdout + p.stderr
+    def model_check(self):
+        """Build and run the tester's test against the tester's own model. Passes only with a PASSED line,
+        no FAILED line and exit code 0."""
+        if not (self.work / self.cfg["model_file"]).exists():
+            return False, "the model file is missing"
+        try:
+            p = subprocess.run(self.model_cmd(), shell=True, cwd=self.work, capture_output=True, text=True,
+                               timeout=self.cfg["test_timeout"])
+            out, code = p.stdout + p.stderr, p.returncode
+        except subprocess.TimeoutExpired:
+            out, code = f"timeout after {self.cfg['test_timeout']} s", 124
         fails = len(FAILED.findall(out))
         pm = PASSED.findall(out)
         if pm:
             self.known_totals["tester"] = int(pm[-1][1])
-        self.log(f"tester test on its own model: exit {p.returncode}, {fails} failures, "
-                 f"{(PASSED.findall(out) or [('?', '?')])[-1]}")
+        ok = code == 0 and bool(pm) and fails == 0
+        self.log(f"tester test on its own model: exit {code}, {fails} failures, "
+                 f"{pm[-1] if pm else 'no PASSED line'}{'' if ok else ' -> NOT PROVEN'}")
+        return ok, out
+
+    def hide_model(self):
+        """The model leaves the project, so that no solver can copy it."""
+        m = self.work / self.cfg["model_file"]
         private = self.dir / "private"
         private.mkdir(exist_ok=True)
         shutil.move(str(m), private / m.name)
-        self.stage()
-        git(self.work, "commit", "-qm", "mihenk: tester")
 
     def validate(self, key, text):
         """Ask the referee whether a failing check follows the specification.
@@ -1013,7 +1028,15 @@ def main():
     r.add_argument("--no-cache", action="store_true", help="always run the tester, even if a cached result matches")
     r.add_argument("--score-cmd", help="external scorer, run outside the sandbox after each accepted change; {dir} is replaced")
     args = ap.parse_args()
-    Run(args).main()
+    run = Run(args)
+    try:
+        run.main()
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            run.log(e.code.splitlines()[0])
+            print(e.code, file=sys.stderr)
+            return 2
+        raise
 
 
 if __name__ == "__main__":

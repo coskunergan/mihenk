@@ -1,7 +1,7 @@
 ---
 description: Mihenk tester. Writes a randomized, fault-injecting test from the specification alone, a reusable test harness, and a coverage map; proves them on its own reference model.
 mode: subagent
-steps: 80
+steps: 140
 permissions:
   - action: subagent
     resource: "*"
