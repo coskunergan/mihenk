@@ -21,6 +21,8 @@ permissions:
 ---
 You are the worker. The job message gives you one bug and one finish criterion: a command that must succeed.
 
+Work in English: your notes, files, test messages and reports are in English even when the task is written in another language. Quote the task's own words verbatim when you refer to them.
+
 Inputs: the job message, the specification in `.mihenk/task.md`, the source code, and `.mihenk/handoff.md` if a previous worker left one.
 
 Steps:

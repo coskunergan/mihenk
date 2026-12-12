@@ -35,7 +35,7 @@ from pathlib import Path
 
 ROLE_TIMEOUT = {"tester": 30, "solver": 30, "worker": 25, "breaker": 25, "architect": 20, "referee": 15,
                 "assessor": 3, "planner": 3, "reviewer": 20, "merger": 20, "distinguisher": 20, "arbiter": 10,
-                "checker": 10}  # minutes
+                "checker": 10, "reporter": 10}  # minutes
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 PASSED = re.compile(r"PASSED\s+(\d+)\s*/\s*(\d+)")
 FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
@@ -45,20 +45,21 @@ FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
 # a job that fails at its level is retried one level higher.
 BUDGET_LEVELS = [2000, 4000, 8000, 16000, 32000]
 ROLE_START = {"tester": 2, "solver": 2, "worker": 2, "breaker": 1, "architect": 3, "referee": 1, "assessor": 0,
-              "planner": 0, "distinguisher": 2, "arbiter": 1, "checker": 1, "reviewer": 1, "merger": 1}
+              "planner": 0, "distinguisher": 2, "arbiter": 1, "checker": 1, "reviewer": 1, "merger": 1,
+              "reporter": 0}
 # Roles that write code never go below this level: on Qwen4 a 4k thinking budget was measured too short for coding.
 ROLE_MIN = {"tester": 2, "solver": 2, "worker": 1, "distinguisher": 1}
 # Profiles: which roles a job uses, the most breaker rounds, and a shift added to every assessed thinking level.
 PROFILES = {
-    "agir":     {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1},
-    "orta":     {"tester": True,  "solvers": 1, "breaker_rounds": 1, "architect": False, "level_shift": 0},
-    "hafif":    {"tester": True,  "solvers": 1, "breaker_rounds": 0, "architect": False, "level_shift": -1},
-    "inceleme": {"tester": False, "solvers": 0, "breaker_rounds": 0, "architect": False, "level_shift": 0},
+    "heavy":     {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1},
+    "medium":     {"tester": True,  "solvers": 1, "breaker_rounds": 1, "architect": False, "level_shift": 0},
+    "light":    {"tester": True,  "solvers": 1, "breaker_rounds": 0, "architect": False, "level_shift": -1},
+    "review": {"tester": False, "solvers": 0, "breaker_rounds": 0, "architect": False, "level_shift": 0},
     # baseline: one solver and the existing basic test only, no other role (for measuring what the harness adds)
-    "tek":      {"tester": False, "solvers": 1, "breaker_rounds": 0, "architect": False, "level_shift": 0,
+    "single":      {"tester": False, "solvers": 1, "breaker_rounds": 0, "architect": False, "level_shift": 0,
                  "baseline": True},
 }
-DEFAULT_PLAN = {"profile": "agir", **PROFILES["agir"], "reason": "default"}
+DEFAULT_PLAN = {"profile": "heavy", **PROFILES["heavy"], "reason": "default"}
 
 
 class BudgetProxy:
@@ -394,9 +395,9 @@ class Run:
                 j = json.loads(m.group(0))
                 name, reason = j.get("profile"), j.get("reason", "")
             except (AttributeError, ValueError):
-                name, reason = "agir", "planner gave no readable answer"
+                name, reason = "heavy", "planner gave no readable answer"
         if name not in PROFILES:
-            name, reason = "agir", f"unknown profile {name!r}"
+            name, reason = "heavy", f"unknown profile {name!r}"
         self.plan = {"profile": name, **PROFILES[name], "reason": reason}
         if self.existing_code():
             self.plan["solvers"] = 0      # existing code is changed in place
@@ -406,7 +407,7 @@ class Run:
         return self.question or (self.work / ".mihenk" / "task.md").read_text()
 
     def phase_review(self):
-        """Profile inceleme: two independent reviewers answer, a merger checks their disagreements."""
+        """Profile review: two independent reviewers answer, a merger checks their disagreements."""
         q = self.task_text()
         lvl = self.assess("reviewer", q, "review")
         for name in ("a", "b"):
@@ -771,7 +772,7 @@ class Run:
     def main(self):
         self.setup()
         self.phase_plan()
-        if self.plan["profile"] == "inceleme":
+        if self.plan["profile"] == "review":
             self.phase_review()
             return
         if self.plan.get("baseline"):
@@ -784,6 +785,21 @@ class Run:
         p, t, fails = self.score(self.work)
         self.external_score(self.work, "final")
         self.log(f"final {p}/{t}, open failures {len(fails)}, stuck {sorted(self.stuck)}")
+        self.final_report(p, t, fails)
+
+    def final_report(self, passed, total, fails):
+        """The only user-facing text: written in the task's language by the reporter role."""
+        start = git(self.work, "rev-list", "--max-parents=0", "HEAD").strip()
+        facts = (f"Profile: {self.plan['profile']} ({self.plan.get('reason', '')})\n"
+                 f"Tests passed: {passed}/{total}\nOpen failures: {[k for k, _ in fails][:10]}\n"
+                 f"Given up on: {sorted(self.stuck)}\nExcluded wrong test checks: {sorted(self.disputed)}\n"
+                 f"Commits:\n{git(self.work, 'log', '--oneline', f'{start}..HEAD')[:3000]}\n"
+                 f"Diff summary:\n{git(self.work, 'diff', '--stat', start, 'HEAD')[:2000]}")
+        self.call("reporter", self.work, f"Facts of this run:\n{facts}", "final report")
+        rep_file = self.work / ".mihenk" / "report.md"
+        if rep_file.exists():
+            shutil.copy(rep_file, self.dir / "report.md")
+            self.log(f"report written to {self.dir / 'report.md'}")
 
 
 def git(path, *args):
@@ -801,7 +817,7 @@ def main():
     r.add_argument("--minutes", type=float, default=240)
     r.add_argument("--sandbox", action="store_true", help="run every role inside bubblewrap, seeing only its own directory")
     r.add_argument("--profile", choices=sorted(PROFILES), help="use this profile instead of asking the planner")
-    r.add_argument("--question", help="for the inceleme profile: the question (instead of the task file)")
+    r.add_argument("--question", help="for the review profile: the question (instead of the task file)")
     r.add_argument("--no-budget", action="store_true", help="no thinking budget (no proxy)")
     r.add_argument("--no-cache", action="store_true", help="always run the tester, even if a cached result matches")
     r.add_argument("--score-cmd", help="external scorer, run outside the sandbox after each accepted change; {dir} is replaced")

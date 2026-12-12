@@ -14,11 +14,11 @@ The loop is run by a script, not by an LLM manager. The script calls each role w
 
 | Profile | For | Roles |
 |---|---|---|
-| `agir` | a new module or large change with easy-to-miss rules (faults, persistence, resource limits) | tester, two solvers, distinguisher, worker, breaker, architect |
-| `orta` | a feature or bug fix within the existing design | tester, worker, one breaker round |
-| `hafif` | a small mechanical change | tester, worker |
-| `inceleme` | explain or analyse code; nothing is changed | two reviewers, merger |
-| `tek` | baseline: the plain single agent in the same harness, to measure what the harness adds | one solver |
+| `heavy` | a new module or large change with easy-to-miss rules (faults, persistence, resource limits) | tester, two solvers, distinguisher, worker, breaker, architect |
+| `medium` | a feature or bug fix within the existing design | tester, worker, one breaker round |
+| `light` | a small mechanical change | tester, worker |
+| `review` | explain or analyse code; nothing is changed | two reviewers, merger |
+| `single` | baseline: the plain single agent in the same harness, to measure what the harness adds | one solver |
 
 **Thinking budgets.** A small proxy between OpenCode and the model server adds a thinking budget (`reasoning.max_tokens`) to every request and counts the tokens each role uses. Levels are 2k, 4k, 8k, 16k and 32k tokens. A short assessor call rates each new job; a job that fails is retried one level higher. On one hard design question, an unbounded answer took 145 s and a 1000-token budget 14 s.
 
@@ -35,7 +35,9 @@ The loop is run by a script, not by an LLM manager. The script calls each role w
 | Breaker | `agents/mihenk-breaker.md` | Read-only on the source. Writes tests that prove a violation, reports early. |
 | Architect | `agents/mihenk-architect.md` | Called only when a bug resists two fixes. Decides how the design must change. |
 | Goal checker | `agents/mihenk-checker.md` | After the tests pass, checks that the change does what the task asked. |
-| Reviewer, merger | `agents/mihenk-reviewer.md`, `agents/mihenk-merger.md` | Profile `inceleme`: two independent answers, disagreements checked in the code. |
+| Reviewer, merger | `agents/mihenk-reviewer.md`, `agents/mihenk-merger.md` | Profile `review`: two independent answers, disagreements checked in the code. |
+
+**Language.** Every working role thinks and writes in English, where the model is strongest. Only the user-facing results (the final report and the answer of a review) are written in the language of the task, so a Turkish task gets a Turkish report and an English task an English one.
 
 Every role starts with an empty context. Roles share files in `.mihenk/`. The tester's and the solvers' results are cached by a hash of everything they depend on (`--no-cache` forces a fresh run).
 
@@ -45,7 +47,7 @@ Needs OpenCode 2.x, Python 3 (standard library only) and git; `--sandbox` also n
 
 ```bash
 python3 mihenk.py run benchmark/kvstore --minutes 120 --sandbox            # the planner picks a profile
-python3 mihenk.py run myproject --profile inceleme --question "How does X work?"
+python3 mihenk.py run myproject --profile review --question "How does X work?"
 ```
 
 The project directory holds the task, the interface files and a `mihenk.json`:
