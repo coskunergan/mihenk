@@ -337,10 +337,26 @@ class VoteTests(unittest.TestCase):
             for word, expected in (("A", "right"), ("B", "wrong"), ("OPEN", "wrong")):
                 def call(role, workdir, message, title, level=None, slot=0, word=word):
                     if role == "distinguisher":
-                        (Path(workdir) / "probe_mihenk.sh").write_text("sh sol.sh\n")
+                        (Path(workdir) / "probe_mihenk.sh").write_text("echo \"CHECK: $(sh sol.sh)\"\n")
                     return word
                 r.call = call
                 self.assertEqual(r.settle("tester:R1", "FAILED: R1", a, b)[0], expected)
+
+    def test_settle_ignores_differences_outside_the_check(self):
+        """A difference elsewhere is not about the check (measured: it made the arbiter keep wrong checks)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            a, b = r.dir / "A", r.dir / "B"
+            for d, body in ((a, "echo one"), (b, "echo two")):
+                shutil.copytree(r.work, d)
+                (d / "sol.sh").write_text(body + "\n")
+            for probe in ("sh sol.sh\n", "sh sol.sh; echo 'CHECK: same'\n"):
+                def call(role, workdir, message, title, level=None, slot=0, probe=probe):
+                    if role == "distinguisher":
+                        (Path(workdir) / "probe_mihenk.sh").write_text(probe)
+                    return "A"
+                r.call = call
+                self.assertEqual(r.settle("tester:R1", "FAILED: R1", a, b)[0], "undecided")
 
     def test_failed_tester_fix_restores_test_and_model(self):
         with tempfile.TemporaryDirectory() as tmp:

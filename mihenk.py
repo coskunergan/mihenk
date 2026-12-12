@@ -1051,9 +1051,10 @@ class Run:
             self.log(f"removed wrong breaker test {file}")
         return False
 
-    def probe_diff(self, name, dir_a, dir_b, focus=""):
+    def probe_diff(self, name, dir_a, dir_b, focus="", marker=None):
         """The distinguisher writes a probe whose output differs between two implementations (full project
-        copies). Returns (box, probe, line index, output A, output B, outputs) or None."""
+        copies). With a marker, only output lines starting with it are compared. Returns (box, probe,
+        line index in A's output, line A, line B, outputs) or None."""
         probe = "probe_mihenk" + Path(self.cfg["tester_file"]).suffix
         box = self.dir / name
         shutil.rmtree(box, ignore_errors=True)
@@ -1077,10 +1078,16 @@ class Run:
                 outs[n] = (r.stdout + r.stderr).splitlines()
             except subprocess.TimeoutExpired:
                 outs[n] = ["timeout"]
-        diff = next(((i, x, y) for i, (x, y) in enumerate(zip(outs["a"], outs["b"])) if x != y), None)
-        if diff is None and len(outs["a"]) != len(outs["b"]):
-            i = min(len(outs["a"]), len(outs["b"]))
-            diff = (i, (outs["a"] + ["<end>"])[i], (outs["b"] + ["<end>"])[i])
+        sel = {n: [(i, x) for i, x in enumerate(outs[n]) if marker is None or x.startswith(marker)] for n in outs}
+        if marker and not sel["a"]:
+            self.log(f"distinguisher's probe prints no {marker} line")
+            return None
+        diff = next(((ia, x, y) for (ia, x), (_, y) in zip(sel["a"], sel["b"]) if x != y), None)
+        if diff is None and len(sel["a"]) != len(sel["b"]):
+            k = min(len(sel["a"]), len(sel["b"]))
+            ia = sel["a"][k][0] if k < len(sel["a"]) else len(outs["a"])
+            diff = (ia, (sel["a"][k][1] if k < len(sel["a"]) else "<end>"),
+                    (sel["b"][k][1] if k < len(sel["b"]) else "<end>"))
         if diff is None:
             self.log("distinguisher: the two implementations behave the same on the probe")
             return None
@@ -1125,9 +1132,14 @@ class Run:
         asking a referee to read the whole test, the distinguisher turns the disagreement into one concrete
         scenario and the arbiter decides which output the specification requires.
         Returns ('right' | 'wrong' | 'undecided', report)."""
-        focus = (f"Focus: this test check passes on A and fails on B. Aim your scenarios at the behaviour it is "
-                 f"about:\n{text[-600:]}")
-        found = self.probe_diff("settle", model_dir, other_dir, focus)
+        line = re.search(r"line=(\d+)", text)
+        where = f" at line {line.group(1)} of `{self.cfg['tester_file']}`" if line else f" in `{self.cfg['tester_file']}`"
+        focus = (f"Reduce this test check to a short scenario. It passes on A and fails on B:\n{text[-600:]}\n"
+                 f"The check is{where}. Start from the test's own setup before that check, keep only the steps the "
+                 f"check needs, and print the value the check looks at on one line starting with `CHECK:`. "
+                 f"That CHECK line must differ between A and B, because the check passes on A and fails on B. "
+                 f"Only CHECK lines are compared.")
+        found = self.probe_diff("settle", model_dir, other_dir, focus, marker="CHECK:")
         if not found:
             return "undecided", ""
         box, probe, i, x, y, outs = found
