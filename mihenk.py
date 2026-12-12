@@ -19,6 +19,7 @@ The project directory holds the task, the interface files and a mihenk.json conf
 Python standard library only.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -52,6 +53,8 @@ class Run:
         self.deadline = time.time() + args.minutes * 60
         self.sandbox = args.sandbox
         self.score_cmd = args.score_cmd
+        self.use_cache = not getattr(args, "no_cache", False)
+        self.cache_root = Path.home() / "mihenk-runs" / "cache"
         self.t0 = time.time()
         self.attempts = {}   # bug key -> number of worker attempts
         self.stuck = set()      # bug keys given up on
@@ -198,13 +201,36 @@ class Run:
         self.log(f"external score ({label}): {(p.stdout.strip().splitlines() or ['?'])[-1]}")
 
     # ---------- phases ----------
+    def tester_key(self, message):
+        """Everything the tester's output depends on: its role file, the job message, the model,
+        and every project file it can see (the editable files are still stubs at this point)."""
+        h = hashlib.sha256()
+        h.update((self.agents / "mihenk-tester.md").read_bytes())
+        h.update(message.encode())
+        h.update(self.cfg["model"].encode())
+        for f in sorted(self.project.rglob("*")):
+            if f.is_file() and f.name != "mihenk.json":
+                h.update(str(f.relative_to(self.project)).encode())
+                h.update(f.read_bytes())
+        return h.hexdigest()[:16]
+
     def phase_tester(self):
         f, m = self.cfg["tester_file"], self.cfg["model_file"]
         model_cmd = self.model_cmd()
-        self.call("tester", self.work,
-                  f"Write the test into `{f}` and the reference model into `{m}`.\n"
-                  f"The test is built and run against the solution with: {self.test_cmd(f)}\n"
-                  f"Prove it against your model with: {model_cmd}", "tester")
+        message = (f"Write the test into `{f}` and the reference model into `{m}`.\n"
+                   f"The test is built and run against the solution with: {self.test_cmd(f)}\n"
+                   f"Prove it against your model with: {model_cmd}")
+        cache = self.cache_root / f"tester-{self.tester_key(message)}"
+        if self.use_cache and (cache / f).exists() and (cache / m).exists():
+            shutil.copy(cache / f, self.work / f)
+            shutil.copy(cache / m, self.work / m)
+            self.log(f"tester reused from cache {cache.name} (same role file, task, model and job)")
+        else:
+            self.call("tester", self.work, message, "tester")
+            if (self.work / f).exists() and (self.work / m).exists():
+                cache.mkdir(parents=True, exist_ok=True)
+                shutil.copy(self.work / f, cache / f)
+                shutil.copy(self.work / m, cache / m)
         if not (self.work / f).exists():
             self.log("tester wrote no test file; continuing with the basic test only")
             return
@@ -434,6 +460,7 @@ def main():
     r.add_argument("--run-dir")
     r.add_argument("--minutes", type=float, default=240)
     r.add_argument("--sandbox", action="store_true", help="run every role inside bubblewrap, seeing only its own directory")
+    r.add_argument("--no-cache", action="store_true", help="always run the tester, even if a cached result matches")
     r.add_argument("--score-cmd", help="external scorer, run outside the sandbox after each accepted change; {dir} is replaced")
     args = ap.parse_args()
     Run(args).main()
