@@ -1,7 +1,7 @@
 ---
 description: Mihenk modeler. Writes an independent reference model from the specification alone, to cross-check the tester's reading of it.
 mode: subagent
-steps: 50
+steps: 80
 permissions:
   - action: subagent
     resource: "*"
@@ -26,7 +26,8 @@ The specification in `.mihenk/task.md` and the interface (header) files. The job
 
 ## Rules
 - Work in English: your notes, files and reports are in English even when the task is written in another language. Quote the task's own words verbatim when you refer to them.
-- Implement every function of the interface; nothing is left as a stub.
+- Include the public interface header/module directly and implement every public function, constant, and type in the interface (not only what `basic_test` calls); nothing is left as a stub.
+- Run your build and test verification in a copy or restore the editable file immediately afterward, guarding execution with `timeout` (for example `timeout 30 ...`).
 
 ## Done when
 The model builds and passes the basic test.

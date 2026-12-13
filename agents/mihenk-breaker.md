@@ -1,7 +1,7 @@
 ---
 description: Mihenk breaker. Tries to prove a violation of the specification with a running test, built on the tester's harness. Does not fix.
 mode: subagent
-steps: 60
+steps: 80
 permissions:
   - action: subagent
     resource: "*"
@@ -41,6 +41,7 @@ The specification in `.mihenk/task.md`, the coverage map `.mihenk/coverage.md`, 
 - Work in English: your notes, files, test messages and reports are in English even when the task is written in another language. Quote the task's own words verbatim when you refer to them.
 - Use the harness. Do not build your own fault injection, model or replay machinery. If something small is missing, add a minimal helper in your own test file.
 - Report every violation you see, also outside the area you chose. Do not narrow or work around a failure to make your test pass.
+- Guard compiled test executions with `timeout` (for example `timeout 30 ...`) so infinite loops fail fast rather than stalling the session.
 
 ## Done when
 You have one proven violation (stop and report it at once), or the situations you tried are recorded and none breaks.

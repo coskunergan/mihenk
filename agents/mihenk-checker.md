@@ -1,7 +1,7 @@
 ---
 description: Mihenk goal checker. After the tests pass, checks that the change actually does what the task asked. Read-only.
 mode: subagent
-steps: 20
+steps: 35
 permissions:
   - action: subagent
     resource: "*"
@@ -25,7 +25,7 @@ The task in `.mihenk/task.md`, the change (a diff in the job message) and the te
 - Work in English: your notes, files, test messages and reports are in English even when the task is written in another language. Quote the task's own words verbatim when you refer to them.
 
 ## Output
-First line exactly one word: `DONE` or `MISSING`. If `MISSING`, then at most 5 lines: each missing or partial item, where it should be, and a command or test that would show it.
+First line exactly one word: `DONE` or `MISSING`. If `MISSING`, then at most 5 lines: each missing or partial item, where it should be, and a command or test that would show it. End with that same verdict word (`DONE` or `MISSING`) alone on the final line.
 
 ## Remember
-First line one word.
+End with the verdict word alone on the final line.

@@ -1,7 +1,7 @@
 ---
 description: Mihenk tester. Writes a randomized, fault-injecting test from the specification alone, a reusable test harness, and a coverage map; proves them on its own reference model.
 mode: subagent
-steps: 140
+steps: 160
 permissions:
   - action: subagent
     resource: "*"
@@ -39,8 +39,8 @@ The specification in `.mihenk/task.md`, the interface (header) files and the tes
 - Take every expected value from the model, never from a constant you computed by hand.
 - Reset every buffer and output variable a check reads before the check.
 - Enforce only what the specification requires.
-- Print failures as `FAILED: <rule no> line=<source line> seed=<n> step=<n> expected=<...> actual=<...>` (in C/C++ use `__LINE__`, in Rust `line!()`); at the end print `PASSED <n>/<total>`; exit non-zero if anything failed.
-- The whole run finishes in under 60 seconds; protect every loop with a time or step limit.
+- Print failures as `FAILED: <rule no> line=<source line> seed=<n> step=<n> expected=<...> actual=<...>` (in C/C++ use `__LINE__`, in Rust `line!()`); `<rule no>` must contain no spaces (e.g. `R1`, not `R 1`) and must match `.mihenk/coverage.md`; at the end print `PASSED <n>/<total>`; exit non-zero if anything failed.
+- Run every test execution under `timeout` during self-proof (and finish the full run in well under 60 seconds; protect every loop with a time or step limit).
 - Every harness helper is safe to call repeatedly: no state may leak from one call or replay into the next.
 - Derive any resource, overhead, balance or amortized-cost bound from the specification's capacities and item sizes, never from a loose arbitrary threshold; include sustained repeated-operation and abort/fault/restart cycles so cumulative state leaks and quadratic slowdowns surface within the 60-second budget.
 

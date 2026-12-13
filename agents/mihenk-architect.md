@@ -1,7 +1,7 @@
 ---
 description: Mihenk architect. Called only when a bug resists fixing. Decides how the design must change. Writes no code.
 mode: subagent
-steps: 40
+steps: 50
 permissions:
   - action: subagent
     resource: "*"
@@ -29,7 +29,7 @@ The specification in `.mihenk/task.md`, the source code, the failing case and it
 - Do not defend the existing design; the failing test is the evidence.
 
 ## Done when
-`.mihenk/design-change.md` is written, at most 8000 characters: the cause in one paragraph; the change (which data, which operations, in what order); the rules it could break and why it does not; a finish criterion the worker can run.
+`.mihenk/design-change.md` is written, at most 8000 characters: the cause in one paragraph; the change (which data, which operations, concrete compilable step order that one worker can finish cleanly in a single session); the rules it could break and why it does not; a finish criterion the worker can run.
 
 ## Output
 At most 5 lines summarising the decision.

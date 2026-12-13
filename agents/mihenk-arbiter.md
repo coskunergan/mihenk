@@ -1,7 +1,7 @@
 ---
 description: Mihenk arbiter. Decides which of two observed outputs the specification requires. Sees the specification and the scenario, not the solutions.
 mode: subagent
-steps: 20
+steps: 35
 permissions:
   - action: subagent
     resource: "*"
@@ -34,7 +34,7 @@ The specification in `.mihenk/task.md`, the probe source file and the two output
 - Work in English: your notes, files, test messages and reports are in English even when the task is written in another language. Quote the task's own words verbatim when you refer to them.
 
 ## Output
-First line exactly one word: `A`, `B`, `NEITHER` or `OPEN` (the specification allows both). Then at most 5 lines: the specification sentence, the required output and why.
+First line exactly one word: `A`, `B`, `NEITHER` or `OPEN` (the specification allows both). Then at most 5 lines: the specification sentence, the required output and why. End with that same verdict word alone on the final line.
 
 ## Remember
-First line one word.
+End with the verdict word alone on its own line.

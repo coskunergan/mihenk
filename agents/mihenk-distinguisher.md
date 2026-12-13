@@ -1,7 +1,7 @@
 ---
 description: Mihenk distinguisher. Writes a probe program whose output differs between two candidate solutions where one of them is wrong.
 mode: subagent
-steps: 40
+steps: 60
 permissions:
   - action: subagent
     resource: "*"
@@ -27,7 +27,8 @@ The specification in `.mihenk/task.md` and both solutions (`cand_a/`, `cand_b/`)
 
 ## Rules
 - Work in English: your notes, files, test messages and reports are in English even when the task is written in another language. Quote the task's own words verbatim when you refer to them.
-- The output must be deterministic: no randomness without a fixed seed.
+- The output must be deterministic: no randomness without a fixed seed, and never print timestamps, process IDs, or pointer/memory addresses.
+- Run each candidate under `timeout` (for example `timeout 30 ...`) so a hang does not stall the session.
 
 ## Done when
 The outputs differ, or a few attempts found no difference.

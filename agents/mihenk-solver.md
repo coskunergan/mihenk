@@ -1,7 +1,7 @@
 ---
 description: Mihenk solver. Writes one complete, independent solution from the specification.
 mode: subagent
-steps: 60
+steps: 100
 permissions:
   - action: subagent
     resource: "*"
@@ -25,6 +25,8 @@ The specification in `.mihenk/task.md`, the interface files and the build and te
 - Prefer the simplest design that meets every rule, including its limits.
 - After every edit to a source file, run the build/test command immediately before reading other files or revising the design. Compiler and test output override mental simulation.
 - Keep `.mihenk/solution-notes.md` updated with confirmed facts and invariants before long test runs so context compaction never loses proven findings.
+- Run compiled test binaries under `timeout` (for example `timeout 30 ./your_test`) so an infinite loop never hangs your session.
+- Never leave editable source files mid-refactor or uncompilable; remove temporary debug prints and scratch files from the workspace before finishing.
 
 ## Done when
 The solution builds without warnings, the basic test passes, and your own short test of the hardest rules passes. Do not polish beyond that; independent tests come next.

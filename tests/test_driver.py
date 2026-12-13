@@ -733,7 +733,7 @@ class GeneralizationTests(unittest.TestCase):
             def do_POST(self):
                 j = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
                 seen_budgets.append(j.get("reasoning_budget"))
-                data = json.dumps({"usage": {"prompt_tokens": 7500, "completion_tokens": 10}}).encode()
+                data = json.dumps({"usage": {"prompt_tokens": 8600, "completion_tokens": 10}}).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -747,7 +747,7 @@ class GeneralizationTests(unittest.TestCase):
         c.request("POST", "/v1/chat/completions", body=body, headers={"Content-Length": str(len(body))})
         c.getresponse().read()
         for _ in range(50):
-            if proxy.last_prompt_tokens == 7500:
+            if proxy.last_prompt_tokens == 8600:
                 break
             time.sleep(0.02)
         c.request("POST", "/v1/chat/completions", body=body, headers={"Content-Length": str(len(body))})
@@ -870,7 +870,7 @@ class GeneralizationTests(unittest.TestCase):
     def test_goal_verdict_warns_when_diff_is_truncated(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp)
-            (r.work / "sol.sh").write_text("# " + "a" * 13000 + "\n")
+            (r.work / "sol.sh").write_text("# " + "a" * 42000 + "\n")
             seen = []
 
             def fake_call(role, workdir, message, title, level=None, slot=0):
@@ -879,7 +879,7 @@ class GeneralizationTests(unittest.TestCase):
             r.call = fake_call
             first, _ = r.goal_verdict()
             self.assertEqual(first, "DONE")
-            self.assertIn("diff truncated at 12000", seen[0])
+            self.assertIn("diff truncated at 40000", seen[0])
             self.assertIn("sol.sh", seen[0])
 
 
@@ -1004,6 +1004,215 @@ class LogicAuditTests(unittest.TestCase):
             out = r.ensure_model(cfg_text, "colab/qwen4", 262144)
             parsed = json.loads(out)
             self.assertIn("qwen4", parsed["providers"]["colab"]["models"])
+
+
+class ResilienceAndLevelTests(unittest.TestCase):
+    def _dummy_proxy(self):
+        import threading
+        return types.SimpleNamespace(
+            lock=threading.Lock(), budget=None, job_cap=None, job_used=0,
+            last_prompt_tokens=0, last_activity=0.0, loop_detected=False,
+            context_limit=None, usage={"requests": 0, "reasoning": 0, "completion": 0, "prompt": 0},
+        )
+
+    def _with_fake_opencode(self, tmp, script_body, fn):
+        import os
+        import stat
+        bindir = Path(tmp) / "fakebin"
+        bindir.mkdir(exist_ok=True)
+        oc = bindir / "opencode"
+        oc.write_text("#!/bin/sh\n" + script_body)
+        oc.chmod(oc.stat().st_mode | stat.S_IXUSR)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{bindir}:{old_path}"
+        try:
+            return fn()
+        finally:
+            os.environ["PATH"] = old_path
+
+    def test_hard_roles_never_start_below_floor_and_heavy_guarantees_level_3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, profile="heavy", retry_delay=0.0)
+            p = self._dummy_proxy()
+            r.proxies = [p]
+            seen_budgets = []
+
+            def run_calls():
+                for role, lvl in (("solver", 0), ("tester", 1), ("worker", 0), ("referee", 0), ("architect", 1)):
+                    r.call(role, r.work, "msg", role, level=lvl)
+                    seen_budgets.append(p.budget)
+                r.plan = {"profile": "light", **mihenk.PROFILES["light"]}
+                r.call("worker", r.work, "msg", "worker", level=0)
+                seen_budgets.append(p.budget)
+
+            self._with_fake_opencode(tmp, "echo ok\n", run_calls)
+            self.assertEqual(seen_budgets, [16000, 16000, 16000, 16000, 32000, 8000])
+            r.raise_level("b1", role="worker")
+            self.assertEqual(r.level["b1"], 3)
+
+    def test_call_recovers_from_stalled_process_and_transient_nonzero_exit(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            cnt = Path(tmp) / "count"
+            cnt.write_text("0")
+            script = (
+                f'n=$(cat "{cnt}"); n=$((n+1)); echo "$n" > "{cnt}"\n'
+                'if [ "$n" = "1" ]; then sleep 10 & wait; fi\n'
+                'if [ "$n" = "2" ]; then echo "RECOVERED_STALL"; exit 0; fi\n'
+                'if [ "$n" = "3" ]; then echo "transient boom"; exit 2; fi\n'
+                'echo "RECOVERED_EXIT"\n'
+            )
+            r = make_run(tmp, profile="medium", stall_timeout=0.4, retry_delay=0.05)
+
+            def act():
+                out1 = r.call("worker", r.work, "m", "stall_test")
+                self.assertIn("RECOVERED_STALL", out1)
+                out2 = r.call("worker", r.work, "m", "exit_test")
+                self.assertIn("RECOVERED_EXIT", out2)
+
+            self._with_fake_opencode(tmp, script, act)
+            log_text = (r.dir / "log.txt").read_text()
+            self.assertIn("stalled; retrying once", log_text)
+            self.assertIn("exited with code 2; retrying once", log_text)
+
+    def test_solver_and_modeler_get_recovery_pass_when_first_build_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, profile="heavy")
+            r.use_cache = True
+            r.cache_root = Path(tmp) / "cache"
+            r.prepare_solvers()
+            r.prepare_modeler()
+            (r.work / "basic.sh").write_text("sh sol.sh\n")
+            shutil.copy(r.work / "basic.sh", r.dir / "sol_a" / "basic.sh")
+            shutil.copy(r.work / "basic.sh", r.dir / "modeler" / "basic.sh")
+            calls = []
+
+            def fake_call(role, workdir, message, title, level=None, slot=0):
+                calls.append((role, title))
+                w = Path(workdir)
+                if role == "solver":
+                    (w / "sol.sh").write_text("echo ok\n" if "recovery" in title else "exit 1\n")
+                elif role == "modeler":
+                    (w / "model2_mihenk.sh").write_text("echo ok\n" if "recovery" in title else "exit 1\n")
+                return ""
+            r.call = fake_call
+            r.run_solver("a", r.solver_message("a"), 2)
+            r.run_modeler()
+            self.assertIn(("solver", "solver a recovery"), calls)
+            self.assertIn(("modeler", "modeler recovery"), calls)
+            self.assertEqual((r.dir / "sol_a" / "sol.sh").read_text(), "echo ok\n")
+            self.assertEqual((r.dir / "private" / "model2_mihenk.sh").read_text(), "echo ok\n")
+
+    def test_proxy_breaks_thinking_repetition_loop_and_caps_next_request(self):
+        import http.client
+        import http.server
+        import threading
+        import time
+        seen_budgets = []
+        req_no = [0]
+
+        class Up(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                req_no[0] += 1
+                j = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                seen_budgets.append(j.get("reasoning_budget"))
+                if req_no[0] == 1:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    unit = "REPEAT_THINKING_LOOP_DETECT_CHUNK_1234567890_"
+                    for idx in range(72):
+                        ev = ("data: " + json.dumps({"choices": [{"delta": {"reasoning_content": unit}}]}) + "\n\n").encode()
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(ev), ev))
+                    self.wfile.flush()
+                    time.sleep(0.5)
+                    try:
+                        self.wfile.write(b"0\r\n\r\n")
+                    except OSError:
+                        pass
+                else:
+                    data = json.dumps({"usage": {"prompt_tokens": 100, "completion_tokens": 5}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Up)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        proxy = mihenk.BudgetProxy(f"http://127.0.0.1:{up.server_address[1]}/v1", context_limit=262144)
+        proxy.budget = 8000
+        c = http.client.HTTPConnection("127.0.0.1", proxy.port)
+        body = b'{"messages": []}'
+        c.request("POST", "/v1/chat/completions", body=body, headers={"Content-Length": str(len(body))})
+        stream_out = c.getresponse().read()
+        self.assertIn(b"data: [DONE]", stream_out)
+        self.assertTrue(proxy.loop_detected)
+        c.request("POST", "/v1/chat/completions", body=body, headers={"Content-Length": str(len(body))})
+        c.getresponse().read()
+        c.request("POST", "/v1/chat/completions", body=body, headers={"Content-Length": str(len(body))})
+        c.getresponse().read()
+        c.close()
+        self.assertEqual(seen_budgets, [8000, mihenk.FLOOR_BUDGET, 8000])
+        up.shutdown()
+        up.server_close()
+        proxy.server.shutdown()
+        proxy.server.server_close()
+
+    def test_stale_handoff_and_design_notes_cleared_across_bugs_and_giveup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "basic.sh").write_text("sh sol.sh\n")
+            (r.work / "sol.sh").write_text("echo 'FAILED: R1 a'; echo 'FAILED: R2 b'; echo 'PASSED 0/2'\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "base")
+            handoff = r.work / ".mihenk" / "handoff.md"
+            design = r.work / ".mihenk" / "design-change.md"
+            handoff.write_text("stale handoff")
+            design.write_text("stale design")
+            r.active_bug = "basic:R1"
+            r.call = Fake(r, {"worker": lambda w, m: None})
+            r.assess = lambda *a, **k: 2
+            r.fix("basic:R2", "bug2", "- sh basic.sh")
+            self.assertFalse(handoff.exists())
+            self.assertFalse(design.exists())
+            handoff.write_text("more stale handoff")
+            design.write_text("more stale design")
+            r.attempts["basic:R2"] = 4
+            r.fix("basic:R2", "bug2", "- sh basic.sh")
+            self.assertIn("basic:R2", r.stuck)
+            self.assertFalse(handoff.exists())
+            self.assertFalse(design.exists())
+
+    def test_default_contexts_are_256k_and_assess_includes_task_excerpt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, parallel=2)
+            p = self._dummy_proxy()
+            r.proxies = [p]
+            (r.work / ".mihenk" / "task.md").write_text("UNIQUE_SPEC_MARKER_XYZ\n")
+            seen = []
+
+            def fake_call(role, workdir, message, title, level=None, slot=0):
+                seen.append(message)
+                return "LEVEL: 0\nREASON: low guess\n"
+            r.call = fake_call
+            lvl = r.assess("worker", "Fix bug", "k1")
+            self.assertEqual(lvl, 2)
+            self.assertIn("UNIQUE_SPEC_MARKER_XYZ", seen[0])
+
+            r.call = mihenk.Run.call.__get__(r, mihenk.Run)
+            def check_ctx():
+                r.in_parallel = True
+                r.call("solver", r.work, "m", "t", level=2)
+                self.assertEqual(p.context_limit, 262144)
+                r.in_parallel = False
+                r.call("worker", r.work, "m", "t", level=2)
+                self.assertEqual(p.context_limit, 262144)
+            self._with_fake_opencode(tmp, "echo ok\n", check_ctx)
+            parsed = json.loads(r.ensure_model('{"providers": {"p": {"models": {"a": {}}}}}', "p/qwen4"))
+            self.assertEqual(parsed["providers"]["p"]["models"]["qwen4"]["limit"]["context"], 262144)
 
 
 if __name__ == "__main__":

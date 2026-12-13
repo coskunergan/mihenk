@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -34,9 +35,9 @@ import http.server
 import urllib.parse
 from pathlib import Path
 
-ROLE_TIMEOUT = {"tester": 45, "solver": 30, "worker": 25, "breaker": 25, "architect": 20, "referee": 15,
-                "assessor": 3, "planner": 3, "reviewer": 20, "merger": 20, "distinguisher": 20, "arbiter": 10,
-                "checker": 10, "reporter": 10, "coder": 180, "modeler": 25}  # minutes
+ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 35, "breaker": 35, "architect": 30, "referee": 20,
+                "assessor": 4, "planner": 4, "reviewer": 25, "merger": 25, "distinguisher": 30, "arbiter": 15,
+                "checker": 15, "reporter": 10, "coder": 180, "modeler": 35}  # minutes
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 PASSED = re.compile(r"PASSED\s+(\d+)\s*/\s*(\d+)")
 FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
@@ -53,20 +54,22 @@ SOLVER_FOCUS = {
 # Thinking budget (tokens) per difficulty level. A short difficulty check sets the level of each job;
 # a job that fails at its level is retried one level higher.
 BUDGET_LEVELS = [2000, 4000, 8000, 16000, 32000]
-ROLE_START = {"tester": 2, "solver": 2, "worker": 2, "breaker": 1, "architect": 3, "referee": 1, "assessor": 0,
-              "planner": 0, "distinguisher": 2, "arbiter": 1, "checker": 1, "reviewer": 1, "merger": 1,
-              "reporter": 0, "coder": 2, "modeler": 2}
-# Roles that write code never go below this level: on Qwen4 a 4k thinking budget was measured too short for coding.
+ROLE_START = {"tester": 2, "solver": 2, "worker": 2, "breaker": 2, "architect": 3, "referee": 2, "assessor": 0,
+              "planner": 1, "distinguisher": 2, "arbiter": 2, "checker": 2, "reviewer": 2, "merger": 2,
+              "reporter": 1, "coder": 2, "modeler": 2}
+# Hard coding, testing, and specification-judgment roles never start below level 2 (8k/request), and heavy profile's
+# level_shift (+1) pushes them to at least level 3 (16k/request; architect reaches level 4 = 32k/request).
 # A job's total thinking across all its requests is capped at JOB_FACTOR x its per-request budget. After that every
 # request of the job gets FLOOR_BUDGET, so the role stops deliberating and writes, runs and tests instead.
-# Measured: a solver at 32k per request thought 183k tokens in 14 requests and ran out of time with half a file.
-JOB_FACTOR = 4
+JOB_FACTOR = 6
 FLOOR_BUDGET = 1000
-ROLE_MIN = {"tester": 2, "solver": 2, "worker": 1, "distinguisher": 1}
-# Roles that only read and explain never go above this level (a review question took 20 minutes at level 3).
-ROLE_MAX = {"reviewer": 2, "merger": 2, "reporter": 1, "checker": 2,
-            # level 4 is only for the architect: with heavy's +1 every worker and solver ran at 32k per request
-            "worker": 3, "solver": 3, "tester": 3, "coder": 3, "modeler": 3, "breaker": 3, "distinguisher": 3, "referee": 2, "arbiter": 2}
+SATURATION_RATIO = 0.85
+ROLE_MIN = {"tester": 2, "solver": 2, "modeler": 2, "worker": 2, "breaker": 2, "distinguisher": 2,
+            "architect": 3, "referee": 2, "arbiter": 2, "checker": 2, "coder": 2, "reviewer": 1, "merger": 1}
+ROLE_MAX = {"reviewer": 3, "merger": 3, "reporter": 1, "checker": 3, "architect": 4,
+            # level 4 is reserved for the architect; all other core roles can scale up to level 3 (16k/request)
+            "worker": 3, "solver": 3, "tester": 3, "coder": 3, "modeler": 3, "breaker": 3,
+            "distinguisher": 3, "referee": 3, "arbiter": 3}
 # Profiles: which roles a job uses, the most breaker rounds, and a shift added to every assessed thinking level.
 PROFILES = {
     "heavy":     {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1},
@@ -78,6 +81,31 @@ PROFILES = {
                  "baseline": True},
 }
 DEFAULT_PLAN = {"profile": "heavy", **PROFILES["heavy"], "reason": "default"}
+
+
+def has_repeat_loop(text, min_len=40, max_len=400, repeats=4):
+    """True when the tail of `text` consists of the same substring repeated >= `repeats` times consecutively."""
+    n = len(text)
+    hi = min(max_len, n // repeats)
+    for k in range(min_len, hi + 1):
+        unit = text[-k:]
+        if all(text[-i * k:-(i - 1) * k] == unit for i in range(2, repeats + 1)):
+            return True
+    return False
+
+
+def kill_proc(p):
+    """Terminate a child process and, when it is its own session/group leader, its entire process group."""
+    try:
+        if os.getpgid(p.pid) == p.pid:
+            os.killpg(p.pid, signal.SIGKILL)
+            return
+    except OSError:
+        pass
+    try:
+        p.kill()
+    except OSError:
+        pass
 
 
 class BudgetProxy:
@@ -95,6 +123,8 @@ class BudgetProxy:
         self.job_used = 0
         self.context_limit = context_limit
         self.last_prompt_tokens = 0
+        self.last_activity = time.time()
+        self.loop_detected = False
         self.usage = {"requests": 0, "reasoning": 0, "completion": 0, "prompt": 0}
         proxy = self
 
@@ -106,7 +136,7 @@ class BudgetProxy:
 
             def forward(self, body=None):
                 cls = http.client.HTTPSConnection if proxy.https else http.client.HTTPConnection
-                conn = cls(proxy.host, proxy.port_up, timeout=3600)
+                conn = cls(proxy.host, proxy.port_up, timeout=300)
                 try:
                     self.relay(conn, body)
                 finally:
@@ -117,44 +147,79 @@ class BudgetProxy:
                            if k.lower() not in ("host", "content-length", "transfer-encoding")}
                 if body is not None:
                     headers["Content-Length"] = str(len(body))
-                conn.request(self.command, self.path, body=body, headers=headers)
-                r = conn.getresponse()
-                self.send_response(r.status)
-                for k, v in r.getheaders():
-                    if k.lower() not in ("transfer-encoding", "connection", "content-length"):
-                        self.send_header(k, v)
-                self.send_header("Transfer-Encoding", "chunked")
-                self.end_headers()
+                headers_sent = False
                 tail = b""
                 streamed_reasoning = 0
                 pending = b""
-                while True:
-                    chunk = r.read1(65536)
-                    if not chunk:
-                        break
-                    tail = (tail + chunk)[-16384:]
-                    lines = (pending + chunk).split(b"\n")
-                    pending = lines.pop()
-                    for raw in lines:
-                        if b'"reasoning_content"' in raw:
-                            s = raw.strip()
-                            if s.startswith(b"data:"):
-                                s = s[5:].strip()
-                            try:
-                                delta = (json.loads(s).get("choices") or [{}])[0].get("delta") or {}
-                                if delta.get("reasoning_content"):
-                                    streamed_reasoning += 1
-                            except ValueError:
-                                pass
-                    try:
-                        self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-                        self.wfile.flush()
-                    except OSError:
-                        break
+                recent_reasoning = ""
+                reasoning_chunks = 0
                 try:
-                    self.wfile.write(b"0\r\n\r\n")
-                except OSError:
-                    pass  # the client may close as soon as it has the last event
+                    conn.request(self.command, self.path, body=body, headers=headers)
+                    r = conn.getresponse()
+                    self.send_response(r.status)
+                    for k, v in r.getheaders():
+                        if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+                            self.send_header(k, v)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    headers_sent = True
+                    while True:
+                        chunk = r.read1(65536)
+                        if not chunk:
+                            break
+                        proxy.last_activity = time.time()
+                        tail = (tail + chunk)[-16384:]
+                        lines = (pending + chunk).split(b"\n")
+                        pending = lines.pop()
+                        abort_stream = False
+                        for raw in lines:
+                            if b'"reasoning_content"' in raw:
+                                s = raw.strip()
+                                if s.startswith(b"data:"):
+                                    s = s[5:].strip()
+                                try:
+                                    delta = (json.loads(s).get("choices") or [{}])[0].get("delta") or {}
+                                    rc_txt = delta.get("reasoning_content")
+                                    if isinstance(rc_txt, str) and rc_txt:
+                                        streamed_reasoning += 1
+                                        reasoning_chunks += 1
+                                        recent_reasoning = (recent_reasoning + rc_txt)[-4096:]
+                                        if reasoning_chunks % 64 == 0 and has_repeat_loop(recent_reasoning):
+                                            with proxy.lock:
+                                                proxy.loop_detected = True
+                                            abort_stream = True
+                                            break
+                                except ValueError:
+                                    pass
+                        if abort_stream:
+                            done_ev = b"data: [DONE]\n\n"
+                            try:
+                                self.wfile.write(b"%x\r\n%s\r\n" % (len(done_ev), done_ev))
+                                self.wfile.flush()
+                            except OSError:
+                                pass
+                            break
+                        try:
+                            self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                            self.wfile.flush()
+                        except OSError:
+                            break
+                    try:
+                        self.wfile.write(b"0\r\n\r\n")
+                    except OSError:
+                        pass  # the client may close as soon as it has the last event
+                except (OSError, http.client.HTTPException) as e:
+                    if not headers_sent:
+                        err = json.dumps({"error": {"message": f"upstream proxy error: {e}"}}).encode()
+                        self.send_response(502)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err)))
+                        self.end_headers()
+                        try:
+                            self.wfile.write(err)
+                        except OSError:
+                            pass
+                    return
                 proxy.count(tail, streamed_reasoning)
 
             def do_GET(self):
@@ -174,6 +239,7 @@ class BudgetProxy:
                 return self.rfile.read(int(self.headers.get("Content-Length", 0)))
 
             def do_POST(self):
+                proxy.last_activity = time.time()
                 body = self.read_body()
                 if proxy.budget and self.path.endswith("/chat/completions"):
                     try:
@@ -182,8 +248,11 @@ class BudgetProxy:
                             b = proxy.budget
                             if proxy.job_cap is not None and proxy.job_used >= proxy.job_cap:
                                 b = min(b, FLOOR_BUDGET)
-                            if proxy.context_limit and proxy.last_prompt_tokens >= int(0.70 * proxy.context_limit):
+                            if proxy.context_limit and proxy.last_prompt_tokens >= int(SATURATION_RATIO * proxy.context_limit):
                                 b = min(b, FLOOR_BUDGET)
+                            if proxy.loop_detected:
+                                b = min(b, FLOOR_BUDGET)
+                                proxy.loop_detected = False
                         j["reasoning"] = {"max_tokens": b}
                         j["reasoning_budget"] = b
                         body = json.dumps(j).encode()
@@ -274,6 +343,7 @@ class Run:
         self.level = {}         # job key -> current thinking level (raised when a job fails)
         self.extra_bugs = []    # bugs found without a test (distinguisher, goal checker): (key, text)
         self.extra_meta = {}    # bug key -> how to check that a bug without a test is gone
+        self.active_bug = None
         self.vote_log = []      # human-verifiable summary of vote/settle decisions for the final report
         self.goal_checked = False
         self.worker_calls = 0
@@ -311,7 +381,7 @@ class Run:
             i = text.index("{") + 1
             text = text[:i] + f'\n  "permissions": [{rule}],' + text[i:]
         text = self.ensure_model(text, self.cfg["model"], self.cfg.get("context", 262144))
-        text = self.ensure_model(text, self.cfg["model_parallel"], self.cfg.get("context_parallel", 196608))
+        text = self.ensure_model(text, self.cfg["model_parallel"], self.cfg.get("context_parallel", 262144))
         for role_model in self.cfg.get("role_models", {}).values():
             text = self.ensure_model(text, role_model, self.cfg.get("context", 262144))
         base = self.base_url(text)
@@ -349,7 +419,7 @@ class Run:
             return m
         return None
 
-    def ensure_model(self, text, model, context=131072):
+    def ensure_model(self, text, model, context=262144):
         """If the run's model (provider/name) is not declared in the OpenCode config, declare it as a copy of
         the provider's first model entry, so a server-side alias such as qwen4-par needs no change to the user's
         own configuration."""
@@ -405,7 +475,7 @@ class Run:
                     errors.append(e)
                     self.aborting = True     # the other slot stops too instead of running for up to 45 minutes
                     for proc in list(self.running.values()):
-                        proc.kill()
+                        kill_proc(proc)
                     return
 
         threads = [threading.Thread(target=worker, args=(s,)) for s in range(min(len(self.homes), len(jobs)))]
@@ -442,35 +512,56 @@ class Run:
         if key in self.level:
             return self.level[key]
         if not self.proxies:
-            return ROLE_START.get(role, 1)
-        out = self.call("assessor", self.work, f"Role: {role}\nJob:\n{message[:6000]}", f"assess {key}", level=0,
-                        slot=slot)
+            return max(ROLE_START.get(role, 2), ROLE_MIN.get(role, 0))
+        task_head = (self.task_text()[:3000]
+                     if (self.work / ".mihenk" / "task.md").exists() or self.question else "")
+        out = self.call("assessor", self.work,
+                        f"Task excerpt:\n{task_head}\n\nRole: {role}\nJob:\n{message[:6000]}",
+                        f"assess {key}", level=0, slot=slot)
         m = re.findall(r"LEVEL:\s*([0-4])", out)
-        lvl = int(m[-1]) if m else ROLE_START.get(role, 1)
+        lvl = int(m[-1]) if m else ROLE_START.get(role, 2)
+        lvl = max(ROLE_MIN.get(role, 0), lvl)
         r = (re.findall(r"REASON:\s*(.+)", out) or [None])[-1]
         self.log(f"assessed {key}: level {lvl}" + (f" ({r.strip()[:120]})" if r else ""))
         self.level[key] = lvl
         return lvl
 
-    def raise_level(self, key):
-        self.level[key] = min(self.level.get(key, 1) + 1, len(BUDGET_LEVELS) - 1)
+    def raise_level(self, key, role="worker"):
+        cur = max(self.level.get(key, ROLE_START.get(role, 2)), ROLE_MIN.get(role, 0))
+        self.level[key] = min(cur + 1, len(BUDGET_LEVELS) - 1)
         self.log(f"{key}: thinking level raised to {self.level[key]}")
+
+    @staticmethod
+    def latest_mtime(path):
+        latest = 0.0
+        for root, dirs, files in os.walk(path):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            for fn in files:
+                try:
+                    latest = max(latest, os.stat(os.path.join(root, fn)).st_mtime)
+                except OSError:
+                    pass
+        return latest
 
     def call(self, role, workdir, message, title, level=None, slot=0):
         """Run one role with OpenCode in a fresh session at a thinking level. Returns the role's whole output."""
         if level is None:
-            level = ROLE_START.get(role, 1)
+            level = ROLE_START.get(role, 2)
+        floor = ROLE_MIN.get(role, 0)
         if role not in ("assessor", "planner"):
-            level += self.plan.get("level_shift", 0)
-        level = max(ROLE_MIN.get(role, 0), min(level, ROLE_MAX.get(role, len(BUDGET_LEVELS) - 1)))
+            level = max(floor, level) + self.plan.get("level_shift", 0)
+        level = max(floor, min(level, ROLE_MAX.get(role, len(BUDGET_LEVELS) - 1)))
         proxy = self.proxies[slot] if self.proxies else None
         home = self.homes[slot] if self.homes else self.home
+        before = None
         if proxy:
             with proxy.lock:
                 proxy.budget = BUDGET_LEVELS[level]
                 proxy.job_cap = JOB_FACTOR * BUDGET_LEVELS[level]
                 proxy.job_used = 0
                 proxy.last_prompt_tokens = 0
+                proxy.last_activity = time.time()
+                proxy.loop_detected = False
                 proxy.context_limit = int(self.cfg.get("context_parallel" if self.in_parallel else "context",
                                                        self.cfg.get("context", 262144)))
             before = dict(proxy.usage)
@@ -490,31 +581,88 @@ class Run:
             raise SystemExit(f"mihenk: {role} not started, another parallel job stopped the run")
         self.log(f"{role} start: {title}")
         t = time.time()
-        p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                             errors="replace")
-        self.running[slot] = p
-        try:
-            out, _ = p.communicate(timeout=minutes * 60)
-            out = ANSI.sub("", out or "")
-            if p.returncode != 0:
-                first_error = next((x for x in out.splitlines() if "error" in x.lower()), out[-200:])
-                self.log(f"WARNING: {role} exited with code {p.returncode}: {first_error.strip()[:200]}")
-        except subprocess.TimeoutExpired:
-            p.kill()
-            out, _ = p.communicate()
-            out = ANSI.sub("", out or "") + f"\n[mihenk: {role} stopped after {minutes:.0f} minutes]"
-        finally:
-            self.running.pop(slot, None)
+        stall_limit = float(self.cfg.get("stall_timeout", 600))
+        retry_delay = float(self.cfg.get("retry_delay", 2.0))
+        out = ""
+        for attempt in range(2):
+            if proxy:
+                with proxy.lock:
+                    proxy.budget = BUDGET_LEVELS[level]
+                    proxy.job_cap = JOB_FACTOR * BUDGET_LEVELS[level]
+                    proxy.last_activity = time.time()
+                    proxy.loop_detected = False
+            t_attempt = time.time()
+            p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 errors="replace", start_new_session=True)
+            self.running[slot] = p
+            chunks = []
+            last_io = [time.time()]
+
+            def _read(pipe=p.stdout):
+                try:
+                    for line in iter(pipe.readline, ""):
+                        chunks.append(line)
+                        last_io[0] = time.time()
+                except (OSError, ValueError):
+                    pass
+
+            rt = threading.Thread(target=_read, daemon=True)
+            rt.start()
+            timed_out = False
+            stalled = False
+            last_fs_check = 0.0
+            last_fs_mtime = self.latest_mtime(workdir) if stall_limit > 0 else 0.0
+            try:
+                while p.poll() is None:
+                    now = time.time()
+                    if now - t_attempt >= minutes * 60:
+                        timed_out = True
+                        kill_proc(p)
+                        break
+                    if stall_limit > 0:
+                        if now - last_fs_check >= 2.0:
+                            last_fs_mtime = self.latest_mtime(workdir)
+                            last_fs_check = now
+                        last_act = max(last_io[0], proxy.last_activity if proxy else 0.0, last_fs_mtime)
+                        if now - last_act >= stall_limit:
+                            stalled = True
+                            kill_proc(p)
+                            break
+                    time.sleep(0.2)
+                p.wait()
+                rt.join(timeout=5)
+                out = ANSI.sub("", "".join(chunks))
+                if timed_out:
+                    out += f"\n[mihenk: {role} stopped after {minutes:.0f} minutes]"
+                elif stalled:
+                    out += f"\n[mihenk: {role} stalled after {stall_limit:.0f}s without activity]"
+                elif p.returncode != 0:
+                    first_error = next((x for x in out.splitlines() if "error" in x.lower()), out[-200:])
+                    self.log(f"WARNING: {role} exited with code {p.returncode}: {first_error.strip()[:200]}")
+            finally:
+                self.running.pop(slot, None)
+                if p.stdout:
+                    try:
+                        p.stdout.close()
+                    except OSError:
+                        pass
+            if not self.aborting and (stalled or (not timed_out and p.returncode != 0)) and attempt == 0 and self.minutes_left() > 5:
+                self.log(f"WARNING: {role} {'stalled' if stalled else f'exited with code {p.returncode}'}; retrying once")
+                if stalled:
+                    level = min(level + 1, ROLE_MAX.get(role, len(BUDGET_LEVELS) - 1))
+                time.sleep(retry_delay)
+                continue
+            break
         (self.dir / "reports").mkdir(exist_ok=True)
         name = f"{int(time.time() - self.t0):06d}-{role}-s{slot}.txt"
         (self.dir / "reports" / name).write_text(out)
         used = ""
-        if proxy:
+        if proxy and before is not None:
             d = {k: proxy.usage[k] - before[k] for k in before}
             reasons = []
             if proxy.job_used >= proxy.job_cap:
                 reasons.append("job cap reached")
-            if proxy.context_limit and proxy.last_prompt_tokens >= int(0.70 * proxy.context_limit):
+            if proxy.context_limit and proxy.last_prompt_tokens >= int(SATURATION_RATIO * proxy.context_limit):
                 reasons.append("context saturation floor")
             capped = f" ({', '.join(reasons)})" if reasons else ""
             used = (f", level {level} ({BUDGET_LEVELS[level]} tokens/request, {proxy.job_cap} per job{capped}), "
@@ -613,7 +761,7 @@ class Run:
                     seen.add(key)
                     failures.append((key, f"$ {cmd}\nFAILED: {rule}{rest}"))
             if (truncated or (not fails and code != 0)) and not any(k == name for k, _ in failures):
-                failures.append((f"{name}", f"$ {cmd}\n{out[-1500:]}"))
+                failures.append((f"{name}", f"$ {cmd}\n{out[-4000:]}"))
         return passed, total, failures
 
     def external_score(self, path, label):
@@ -679,7 +827,7 @@ class Run:
             files = [str(f.relative_to(self.work)) for f in sorted(self.work.rglob("*"))
                      if f.is_file() and f.relative_to(self.work).parts[0] not in (".git", ".mihenk")]
             existing = self.existing_code()
-            msg = (f"Task:\n{self.task_text()[:8000]}\n\n"
+            msg = (f"Task:\n{self.task_text()[:24000]}\n\n"
                    f"Project files: {', '.join(files)}\n"
                    f"Files to change: {', '.join(self.cfg['editable'])} "
                    f"({'they already contain code' if existing else 'they are empty stubs'})\n"
@@ -757,11 +905,11 @@ class Run:
                 self.call("tester", self.work,
                           f"Your test does not build or does not pass on your own model. Fix the test, the harness or the "
                           f"model until it does; finish any part you left unfinished.\nCommand: {model_cmd}\n"
-                          f"Output (last lines):\n{out[-3000:]}", f"tester fix {tries}", level=lvl, slot=slot)
+                          f"Output (last lines):\n{out[-8000:]}", f"tester fix {tries}", level=lvl, slot=slot)
                 ok, out = self.model_check()
             if not ok:
                 raise SystemExit("mihenk: the tester's test does not pass on its own model; the run cannot rely on it. "
-                                 f"Last output:\n{out[-1500:]}")
+                                 f"Last output:\n{out[-3000:]}")
             self.hide_model()
         else:
             ok, out = self.builds_and_runs(f)
@@ -770,12 +918,12 @@ class Run:
                 tries += 1
                 self.log(f"tester's test does not build or run; back to the tester ({tries}/2)")
                 self.call("tester", self.work, f"Your test does not build or does not run to its end. Fix it.\n"
-                          f"Command: {self.test_cmd(f)}\nOutput (last lines):\n{out[-3000:]}", f"tester fix {tries}",
+                          f"Command: {self.test_cmd(f)}\nOutput (last lines):\n{out[-8000:]}", f"tester fix {tries}",
                           level=lvl, slot=slot)
                 ok, out = self.builds_and_runs(f)
             if not ok:
                 raise SystemExit("mihenk: the tester's test does not build or run; the run cannot rely on it. "
-                                 f"Last output:\n{out[-1500:]}")
+                                 f"Last output:\n{out[-3000:]}")
             p_, t_, fails = self.score(self.work, [("tester", self.test_cmd(f))])
             self.log(f"tester test on the current code: {p_}/{t_}, failing {[k for k, _ in fails][:8]}")
         bad = self.revert_tracked(keep=[f, self.cfg["harness_file"], m])
@@ -827,8 +975,16 @@ class Run:
             self.log(f"solver {name} reused from cache {cache.name}")
             return
         self.call("solver", d, msg, f"solver {name}", level=level, slot=slot)
+        _, _, b_fails = self.score(d, [("basic", self.cfg["basic_test"])])
+        if b_fails and self.minutes_left() > 10:
+            self.log(f"solver {name} failed the basic test; running recovery pass")
+            self.call("solver", d,
+                      f"Your solution in {', '.join(self.cfg['editable'])} does not build or fails the basic test. "
+                      f"Fix all build errors and failures now:\n{b_fails[0][1][-4000:]}",
+                      f"solver {name} recovery", level=min(level + 1, ROLE_MAX["solver"]), slot=slot)
+            _, _, b_fails = self.score(d, [("basic", self.cfg["basic_test"])])
         # only a solution that builds and passes the basic test is worth reusing
-        if self.score(d, [("basic", self.cfg["basic_test"])])[2]:
+        if b_fails:
             self.log(f"solver {name} does not pass the basic test; not cached")
             return
         cache.mkdir(parents=True, exist_ok=True)
@@ -953,8 +1109,9 @@ class Run:
         d = self.dir / "modeler"
         m2 = self.cfg["model2_file"]
         ed = self.cfg["editable"][0]
-        msg = (f"Write your model into `{m2}`. It implements the same interface as `{ed}`. To check that it builds, "
-               f"copy it over `{ed}` in this directory and run: {self.cfg['basic_test']}")
+        msg = (f"Write your model into `{m2}`. It must implement every public function and type from the interface "
+               f"(matching `{ed}`), not only what the basic test calls. To check that it builds, copy it over "
+               f"`{ed}` in this directory (or test in a copy) and run: {self.cfg['basic_test']}")
         cache = self.cache_root / f"modeler-{self.role_key('mihenk-modeler.md', msg)}"
         if self.use_cache and (cache / m2).exists():
             (d / m2).parent.mkdir(parents=True, exist_ok=True)
@@ -962,17 +1119,25 @@ class Run:
             self.log(f"modeler reused from cache {cache.name}")
         else:
             self.call("modeler", d, msg, "modeler", level=ROLE_START["modeler"], slot=slot)
-            if self.model2_builds(d):
+            ok, err = self.model2_check(d)
+            if not ok and self.minutes_left() > 10:
+                self.log("modeler output failed basic check; running recovery pass")
+                self.call("modeler", d,
+                          f"Your model `{m2}` is missing, does not build, or failed the basic test. Finish it and "
+                          f"ensure `{self.cfg['basic_test']}` passes when `{m2}` replaces `{ed}`:\n{err[-4000:]}",
+                          "modeler recovery", level=min(ROLE_START["modeler"] + 1, ROLE_MAX["modeler"]), slot=slot)
+                ok, _ = self.model2_check(d)
+            if ok:
                 cache.mkdir(parents=True, exist_ok=True)
                 self.cache_copy([m2], d, cache)
         if (d / m2).exists():
             (self.dir / "private" / m2).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(d / m2, self.dir / "private" / m2)
 
-    def model2_builds(self, d):
+    def model2_check(self, d):
         m2, ed = d / self.cfg["model2_file"], self.cfg["editable"][0]
         if not m2.exists():
-            return False
+            return False, f"{self.cfg['model2_file']} is missing"
         box = self.dir / "model2_check"
         shutil.rmtree(box, ignore_errors=True)
         shutil.copytree(d, box, ignore=self.ws_ignore())
@@ -980,9 +1145,14 @@ class Run:
         try:
             r = subprocess.run(self.cfg["basic_test"], shell=True, cwd=box, capture_output=True, text=True,
                                timeout=self.cfg["test_timeout"])
-            return r.returncode == 0
+            return r.returncode == 0, r.stdout + r.stderr
         except subprocess.TimeoutExpired:
-            return False
+            return False, f"timeout after {self.cfg['test_timeout']} s"
+        finally:
+            shutil.rmtree(box, ignore_errors=True)
+
+    def model2_builds(self, d):
+        return self.model2_check(d)[0]
 
     def role_key(self, role_file, message):
         """Cache key of a role that reads only the specification: role file, job, model, project files."""
@@ -1109,7 +1279,7 @@ class Run:
             shutil.copy(hidden, self.work / m)
         self.call("tester", self.work,
                   f"This check of your test was found wrong against the specification:\n{text}\n\n"
-                  f"Evidence:\n{report[:4000]}\n\nFix only this check in `{file}` so that it enforces exactly "
+                  f"Evidence:\n{report[:8000]}\n\nFix only this check in `{file}` so that it enforces exactly "
                   f"what the specification requires. Keep everything else."
                   + (f" If your model `{m}` makes the same mistake, fix it too; the test must pass on it."
                      if backup is not None else ""), f"tester fix {key}")
@@ -1231,7 +1401,7 @@ class Run:
         try:
             verdict = self.call("arbiter", seat,
                                 f"Probe source: {probe}\nFirst differing output line (line {i + 1}):\nA: {x}\nB: {y}\n"
-                                f"Output of A up to there:\n" + "\n".join(outs["a"][max(0, i - 15):i + 1]),
+                                f"Output of A up to there:\n" + "\n".join(outs["a"][max(0, i - 40):i + 1]),
                                 name, slot=slot)
         finally:
             shutil.rmtree(seat, ignore_errors=True)
@@ -1267,8 +1437,8 @@ class Run:
             self.extra_bugs.append((key, f"A distinguishing scenario shows a bug in the current solution.\n"
                                          f"Probe output line {i + 1}: current solution prints {mine!r}.\n"
                                          f"{expected}"
-                                         f"Arbiters (judged against the specification):\n{verdict[:1200]}\n"
-                                         f"Probe source ({probe}):\n{probe_src[:3000]}"))
+                                         f"Arbiters (judged against the specification):\n{verdict[:3000]}\n"
+                                         f"Probe source ({probe}):\n{probe_src[:8000]}"))
 
     def distinguish_model(self):
         """Cross-check the kept solution against the modeler's independent model on normal, in-capacity
@@ -1299,8 +1469,8 @@ class Run:
             self.extra_bugs.append((key, f"A functional comparison against the independent model shows a bug in the "
                                          f"current solution.\nProbe output line {i + 1}: current solution prints "
                                          f"{x!r}.\n{expected}"
-                                         f"Arbiters (judged against the specification):\n{verdict[:1200]}\n"
-                                         f"Probe source ({probe}):\n{probe_src[:3000]}"))
+                                         f"Arbiters (judged against the specification):\n{verdict[:3000]}\n"
+                                         f"Probe source ({probe}):\n{probe_src[:8000]}"))
 
     def settle(self, key, text, model_dir, other_dir):
         """Is a test check right? The tester's model passes it, another implementation fails it. Instead of
@@ -1309,7 +1479,7 @@ class Run:
         Returns ('right' | 'wrong' | 'undecided', report)."""
         line = re.search(r"line=(\d+)", text)
         where = f" at line {line.group(1)} of `{self.cfg['tester_file']}`" if line else f" in `{self.cfg['tester_file']}`"
-        focus = (f"Reduce this test check to a short scenario. It passes on A and fails on B:\n{text[-600:]}\n"
+        focus = (f"Reduce this test check to a short scenario. It passes on A and fails on B:\n{text[-2000:]}\n"
                  f"The check is{where}. Start from the test's own setup before that check, keep only the steps the "
                  f"check needs, and print the value the check looks at on one line starting with `CHECK:`. "
                  f"That CHECK line must differ between A and B, because the check passes on A and fails on B. "
@@ -1329,8 +1499,8 @@ class Run:
             result = "undecided"
         verdict = next((rep for v, rep in pairs if v in ("B", "NEITHER", "OPEN")), pairs[0][1] or "")
         report = (f"Scenario ({probe}, output line {i + 1}): your model prints {x!r}, another implementation "
-                  f"prints {y!r}.\nArbiter ({verdicts[0] or 'NONE'} / {verdicts[1] or 'NONE'}):\n{verdict[:1200]}\n"
-                  f"Probe source:\n{(box / probe).read_text()[:2500]}")
+                  f"prints {y!r}.\nArbiter ({verdicts[0] or 'NONE'} / {verdicts[1] or 'NONE'}):\n{verdict[:3000]}\n"
+                  f"Probe source:\n{(box / probe).read_text()[:8000]}")
         return result, report
 
     def diff_solutions(self):
@@ -1344,20 +1514,36 @@ class Run:
         n = self.attempts.get(key, 0)
         self.worker_calls += 1
         design = self.work / ".mihenk" / "design-change.md"
+        handoff_file = self.work / ".mihenk" / "handoff.md"
+        if self.active_bug != key:
+            design.unlink(missing_ok=True)
+            handoff_file.unlink(missing_ok=True)
+            self.active_bug = key
         if n == 2 and self.plan.get("architect", True):
             self.call("architect", self.work,
                       f"This bug resisted two fix attempts.\n{text}\n\n"
-                      f"Handoff notes (last 4000 characters):\n{self.handoff()}\nAll test commands:\n{tests_txt}",
-                      f"architect {key}", level=max(3, self.level.get(key, 1)))
+                      f"Handoff notes (last 8000 characters):\n{self.handoff()}\nAll test commands:\n{tests_txt}",
+                      f"architect {key}", level=max(3, self.level.get(key, ROLE_START["worker"])))
         if n >= 4:
             self.stuck.add(key)
+            design.unlink(missing_ok=True)
+            handoff_file.unlink(missing_ok=True)
             self.log(f"giving up on {key}")
             return
         extra = " Apply the design change in .mihenk/design-change.md." if design.exists() and n >= 2 else ""
         b_pass, b_total, b_fails = self.score(self.work)
         before = b_total - b_pass          # failing checks; the number of checks can change with the code
         before_rules = {k for k, _ in b_fails}
-        job = (f"Fix this bug.{extra}\n{text}\n\n"
+        special = ""
+        if key.startswith("probe:"):
+            special = ("\nNote: existing project tests already pass. Reproduce this bug by compiling and running a "
+                       "temporary copy of the Probe source above in /tmp (do not leave probe files in the project "
+                       "directory), verify the output line matches the expected value, and then run every test "
+                       "command below.")
+        elif key == "goal":
+            special = ("\nNote: existing project tests pass, so implement every missing specification requirement "
+                       "listed above in the real source file and verify all test commands below still pass.")
+        job = (f"Fix this bug.{extra}\n{text}{special}\n\n"
                f"Finish criterion: the failure above no longer appears.\n"
                f"Also run every test command, nothing else may break:\n{tests_txt}")
         report = self.call("worker", self.work, job, f"worker {key} #{n + 1}", level=self.assess("worker", job, key))
@@ -1384,14 +1570,14 @@ class Run:
             self.external_score(self.work, "after fix")
             if key not in {k for k, _ in fails} or no_test:
                 self.attempts.pop(key, None)
-                if design.exists():
-                    design.unlink()
+                design.unlink(missing_ok=True)
+                handoff_file.unlink(missing_ok=True)
             else:
                 self.attempts[key] = n   # progress: this attempt does not count toward giving up
         else:
             git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
             self.log(f"reverted: failing checks {before} -> {after}" + (" (regression)" if new_rules else ""))
-            self.raise_level(key)
+            self.raise_level(key, role="worker")
         if re.search(r"contradict|not required by the spec|specification does not", report, re.I) \
                 and key not in self.validated and not self.validate(key, text):
             self.attempts.pop(key, None)
@@ -1450,7 +1636,7 @@ class Run:
 
     def handoff(self):
         h = self.work / ".mihenk" / "handoff.md"
-        return h.read_text(errors="replace")[-4000:] if h.exists() else "(none)"
+        return h.read_text(errors="replace")[-8000:] if h.exists() else "(none)"
 
     def protected(self):
         return [f for f in [self.cfg["tester_file"], self.cfg["harness_file"]]
@@ -1498,9 +1684,9 @@ class Run:
     def goal_verdict(self):
         start = git(self.work, "rev-list", "--max-parents=0", "HEAD").strip()
         full_diff = git(self.work, "diff", start, "--", *self.cfg["editable"])
-        diff = full_diff[:12000]
-        if len(full_diff) > 12000:
-            diff += (f"\n... [diff truncated at 12000 of {len(full_diff)} chars; read "
+        diff = full_diff[:40000]
+        if len(full_diff) > 40000:
+            diff += (f"\n... [diff truncated at 40000 of {len(full_diff)} chars; read "
                      f"{', '.join(self.cfg['editable'])} directly in the workspace to inspect the full code]")
         out = self.call("checker", self.work, f"The change (diff from the start of this run):\n{diff}", "goal check")
         first = last_word(out, ("DONE", "MISSING")) or "DONE"
@@ -1512,7 +1698,7 @@ class Run:
         self.goal_checked = True
         first, out = self.goal_verdict()
         if first == "MISSING":
-            self.extra_bugs.append(("goal", f"A goal check found the task not fully done:\n{out[:1500]}"))
+            self.extra_bugs.append(("goal", f"A goal check found the task not fully done:\n{out[:4000]}"))
             return True
         return False
 
