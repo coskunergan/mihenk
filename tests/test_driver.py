@@ -573,7 +573,49 @@ class ProxyTests(unittest.TestCase):
             time.sleep(0.02)
         self.assertEqual(got["path"], "/api/v2/chat/completions")
         self.assertEqual(got["body"]["reasoning"], {"max_tokens": 2000})
+        self.assertEqual(got["body"]["reasoning_budget"], 2000)
         self.assertEqual(proxy.usage["reasoning"], 5)
+        up.shutdown()
+        up.server_close()
+        proxy.server.shutdown()
+        proxy.server.server_close()
+
+    def test_streamed_reasoning_content_fallback_for_llama_server(self):
+        import http.client
+        import http.server
+        import threading
+        import time
+
+        class Up(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                sse = (b'data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}\n\n'
+                       b'data: {"choices":[{"delta":{"reasoning_content":" step 2"}}]}\n\n'
+                       b'data: {"choices":[{"delta":{"content":"done"}}]}\n\n'
+                       b'data: {"usage":{"prompt_tokens":10,"completion_tokens":3}}\n\n')
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Up)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        proxy = mihenk.BudgetProxy(f"http://127.0.0.1:{up.server_address[1]}/v1")
+        proxy.budget = 2000
+        c = http.client.HTTPConnection("127.0.0.1", proxy.port)
+        body = b'{"messages": []}'
+        c.request("POST", "/v1/chat/completions", body=body, headers={"Content-Length": str(len(body))})
+        c.getresponse().read()
+        c.close()
+        for _ in range(50):
+            if proxy.usage["reasoning"]:
+                break
+            time.sleep(0.02)
+        self.assertEqual(proxy.usage["reasoning"], 2)
+        self.assertEqual(proxy.job_used, 2)
         up.shutdown()
         up.server_close()
         proxy.server.shutdown()
@@ -584,6 +626,52 @@ class VerdictTests(unittest.TestCase):
     def test_last_verdict_line_wins(self):
         out = "tool log: the example says\nA\n...thinking...\nB\n"
         self.assertEqual(mihenk.last_word(out, ("A", "B", "NEITHER", "OPEN")), "B")
+
+    def test_settle_requires_two_agreeing_arbiters_and_treats_empty_as_undecided(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            a, b = r.dir / "a", r.dir / "b"
+            for d, line in ((a, "echo 'CHECK: one'"), (b, "echo 'CHECK: two'")):
+                shutil.copytree(r.work, d)
+                (d / "sol.sh").write_text(line + "\n")
+            for pair, want in ((["A", "B"], "undecided"), (["", ""], "undecided"), (["B", ""], "undecided")):
+                it = iter(pair)
+
+                def call(role, workdir, message, title, level=None, slot=0):
+                    if role == "distinguisher":
+                        (Path(workdir) / "probe_mihenk.sh").write_text("sh sol.sh\n")
+                        return ""
+                    return next(it)
+                r.call = call
+                res, _ = r.settle("tester:R1", "FAILED: R1 line=1", a, b)
+                self.assertEqual(res, want, f"pair {pair} should be {want}")
+
+    def test_tester_fix_reverts_changes_outside_test_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "test_mihenk.sh").write_text("echo 'PASSED 1/1'\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "tester")
+
+            def tamper(w, msg):
+                (w / "basic.sh").write_text("echo tampered\n")
+                (w / "test_mihenk.sh").write_text("echo 'PASSED 2/2'\n")
+            r.call = Fake(r, {"tester": tamper})
+            self.assertTrue(r.tester_fix("tester:R1", "FAILED: R1", "test_mihenk.sh", "wrong"))
+            self.assertEqual((r.work / "basic.sh").read_text(), "exit 0\n")
+
+    def test_vote_log_reaches_final_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.vote_log.append("tester:R16: kept (test right vs model2)")
+            seen = []
+
+            def fake_call(role, workdir, message, title, level=None, slot=0):
+                seen.append(message)
+                return ""
+            r.call = fake_call
+            r.final_report(10, 10, [])
+            self.assertIn("tester:R16: kept (test right vs model2)", seen[0])
 
 
 if __name__ == "__main__":

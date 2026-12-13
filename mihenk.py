@@ -116,11 +116,26 @@ class BudgetProxy:
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
                 tail = b""
+                streamed_reasoning = 0
+                pending = b""
                 while True:
                     chunk = r.read1(65536)
                     if not chunk:
                         break
                     tail = (tail + chunk)[-16384:]
+                    lines = (pending + chunk).split(b"\n")
+                    pending = lines.pop()
+                    for raw in lines:
+                        if b'"reasoning_content"' in raw:
+                            s = raw.strip()
+                            if s.startswith(b"data:"):
+                                s = s[5:].strip()
+                            try:
+                                delta = (json.loads(s).get("choices") or [{}])[0].get("delta") or {}
+                                if delta.get("reasoning_content"):
+                                    streamed_reasoning += 1
+                            except ValueError:
+                                pass
                     try:
                         self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                         self.wfile.flush()
@@ -130,7 +145,7 @@ class BudgetProxy:
                     self.wfile.write(b"0\r\n\r\n")
                 except OSError:
                     pass  # the client may close as soon as it has the last event
-                proxy.count(tail)
+                proxy.count(tail, streamed_reasoning)
 
             def do_GET(self):
                 self.forward()
@@ -158,6 +173,7 @@ class BudgetProxy:
                             if proxy.job_cap is not None and proxy.job_used >= proxy.job_cap:
                                 b = min(b, FLOOR_BUDGET)
                         j["reasoning"] = {"max_tokens": b}
+                        j["reasoning_budget"] = b
                         body = json.dumps(j).encode()
                     except ValueError:
                         pass
@@ -167,21 +183,32 @@ class BudgetProxy:
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def count(self, tail):
+    def count(self, tail, streamed_reasoning=0):
         """Read the usage block from the end of a response (a streamed SSE response or plain JSON)."""
         u = None
+        plain_reasoning = 0
         for line in tail.decode(errors="replace").splitlines():
             line = line.strip()
             if line.startswith("data:"):
                 line = line[5:].strip()
-            if not line.startswith("{") or '"usage"' not in line:
+            if not line.startswith("{"):
+                continue
+            if '"usage"' not in line and '"reasoning_content"' not in line:
                 continue
             try:
-                u = json.loads(line).get("usage") or u
+                obj = json.loads(line)
+                u = obj.get("usage") or u
+                if not streamed_reasoning:
+                    msg = (obj.get("choices") or [{}])[0].get("message") or {}
+                    rc = msg.get("reasoning_content")
+                    if isinstance(rc, str) and rc:
+                        plain_reasoning = max(1, len(rc) // 4)
             except ValueError:
                 continue
         if u:
             r = (u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+            if not r:
+                r = streamed_reasoning or plain_reasoning
             with self.lock:
                 self.usage["requests"] += 1
                 self.usage["prompt"] += u.get("prompt_tokens", 0)
@@ -233,6 +260,7 @@ class Run:
         self.level = {}         # job key -> current thinking level (raised when a job fails)
         self.extra_bugs = []    # bugs found without a test (distinguisher, goal checker): (key, text)
         self.extra_meta = {}    # bug key -> how to check that a bug without a test is gone
+        self.vote_log = []      # human-verifiable summary of vote/settle decisions for the final report
         self.goal_checked = False
         self.worker_calls = 0
         self.max_worker_calls = 40
@@ -270,6 +298,8 @@ class Run:
             text = text[:i] + f'\n  "permissions": [{rule}],' + text[i:]
         text = self.ensure_model(text, self.cfg["model"], self.cfg.get("context", 262144))
         text = self.ensure_model(text, self.cfg["model_parallel"], self.cfg.get("context_parallel", 196608))
+        for role_model in self.cfg.get("role_models", {}).values():
+            text = self.ensure_model(text, role_model, self.cfg.get("context", 262144))
         base = self.base_url(text)
         slots = max(1, int(self.cfg.get("parallel", 1)))
         for k in range(slots):
@@ -413,7 +443,8 @@ class Run:
             proxy.job_used = 0
             before = dict(proxy.usage)
         minutes = min(ROLE_TIMEOUT[role], max(1, self.minutes_left()))
-        model = self.cfg["model_parallel"] if self.in_parallel else self.cfg["model"]
+        model = (self.cfg.get("role_models", {}).get(role)
+                 or (self.cfg["model_parallel"] if self.in_parallel else self.cfg["model"]))
         cmd = ["opencode", "run", "--standalone", "--auto", "--agent", f"mihenk-{role}",
                "-m", model, "--title", title, message]
         env = {"HOME": str(home), "PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8", "TERM": "dumb"}
@@ -915,8 +946,10 @@ class Run:
             return
         test = [("tester", self.test_cmd(tf))]
         failing = {}
+        impl_dirs = []
         for label, src in impls:
             d = self.impl_dir(label, src)
+            impl_dirs.append(d)
             for k, t in self.score(d, test)[2]:
                 if k.startswith("tester:"):
                     failing.setdefault(k, []).append((label, d, t))
@@ -935,11 +968,16 @@ class Run:
             result, report = self.settle(key, text, own, d)
             self.log(f"{key}: settled against {label}: test {result}")
             if result == "right":
+                self.vote_log.append(f"{key}: kept (test right vs {label})")
                 continue
             if result == "wrong" and self.tester_fix(key, text, tf, report):
                 own = self.impl_dir("tester model", model)   # the fix may have changed the model
+                for other_d in impl_dirs:
+                    self.copy_tests_to(other_d)              # keep all vote copies on the current test/harness
+                self.vote_log.append(f"{key}: fixed by tester (was wrong vs {label})")
                 continue
             self.disputed.add(key)
+            self.vote_log.append(f"{key}: excluded ({result} vs {label})")
             self.log(f"{key}: excluded from the gate ({result})")
         if settled < len(suspicious):
             self.log(f"vote: {len(suspicious) - settled} suspicious rule(s) not settled; they stay in the gate",
@@ -994,7 +1032,9 @@ class Run:
                   f"what the specification requires. Keep everything else."
                   + (f" If your model `{m}` makes the same mistake, fix it too; the test must pass on it."
                      if backup is not None else ""), f"tester fix {key}")
-        git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
+        bad = self.revert_tracked(keep=[file, self.cfg["harness_file"], m])
+        if bad:
+            self.log(f"tester changed files outside its own: {bad[:5]}; reverted")
         ok = True
         if backup is not None:
             ok = self.model_check()[0]
@@ -1093,20 +1133,20 @@ class Run:
             return None
         return (box, probe) + diff + (outs,)
 
-    def arbitrate(self, box, probe, i, x, y, outs):
+    def arbitrate(self, box, probe, i, x, y, outs, name="arbiter", slot=0):
         """One concrete question: which of two output lines does the specification require? The arbiter works
         in a copy without the solution source, removed with its scratch files afterwards."""
-        seat = self.blind_copy("arbiter")
+        seat = self.blind_copy(name)
         shutil.copy(box / probe, seat / probe)
         try:
             verdict = self.call("arbiter", seat,
                                 f"Probe source: {probe}\nFirst differing output line (line {i + 1}):\nA: {x}\nB: {y}\n"
                                 f"Output of A up to there:\n" + "\n".join(outs["a"][max(0, i - 15):i + 1]),
-                                "arbiter")
+                                name, slot=slot)
         finally:
             shutil.rmtree(seat, ignore_errors=True)
-        first = last_word(verdict, ("A", "B", "NEITHER", "OPEN")) or "OPEN"
-        self.log(f"outputs differ at line {i + 1} (A: {x[:60]} | B: {y[:60]}); arbiter says {first}")
+        first = last_word(verdict, ("A", "B", "NEITHER", "OPEN"))
+        self.log(f"outputs differ at line {i + 1} (A: {x[:60]} | B: {y[:60]}); {name} says {first or 'NONE'}")
         return first, verdict
 
     def distinguish(self, kept):
@@ -1117,6 +1157,7 @@ class Run:
             return
         box, probe, i, x, y, outs = found
         first, verdict = self.arbitrate(box, probe, i, x, y, outs)
+        first = first or "OPEN"
         wrong = {"A": "b", "B": "a", "NEITHER": "both"}.get(first)
         if wrong in (kept, "both"):
             key = f"probe:{i + 1}"
@@ -1130,7 +1171,7 @@ class Run:
     def settle(self, key, text, model_dir, other_dir):
         """Is a test check right? The tester's model passes it, another implementation fails it. Instead of
         asking a referee to read the whole test, the distinguisher turns the disagreement into one concrete
-        scenario and the arbiter decides which output the specification requires.
+        scenario and two independent arbiters decide which output the specification requires.
         Returns ('right' | 'wrong' | 'undecided', report)."""
         line = re.search(r"line=(\d+)", text)
         where = f" at line {line.group(1)} of `{self.cfg['tester_file']}`" if line else f" in `{self.cfg['tester_file']}`"
@@ -1143,12 +1184,20 @@ class Run:
         if not found:
             return "undecided", ""
         box, probe, i, x, y, outs = found
-        first, verdict = self.arbitrate(box, probe, i, x, y, outs)
-        # A is the tester's model: if the specification requires B, allows both or requires neither,
-        # the check enforces something the specification does not require
-        result = "right" if first == "A" else "wrong"
+        pairs = self.parallel([(self.arbitrate, {"box": box, "probe": probe, "i": i, "x": x, "y": y,
+                                                 "outs": outs, "name": f"arbiter_{n}"}) for n in ("1", "2")])
+        verdicts = [v for v, _ in pairs]
+        # A is the tester's model: both arbiters must agree. Missing/timeout output (None) or disagreement -> undecided.
+        if verdicts == ["A", "A"]:
+            result = "right"
+        elif all(v in ("B", "NEITHER", "OPEN") for v in verdicts):
+            result = "wrong"
+        else:
+            result = "undecided"
+        verdict = next((rep for v, rep in pairs if v in ("B", "NEITHER", "OPEN")), pairs[0][1] or "")
         report = (f"Scenario ({probe}, output line {i + 1}): your model prints {x!r}, another implementation "
-                  f"prints {y!r}.\nArbiter:\n{verdict[:1200]}\nProbe source:\n{(box / probe).read_text()[:2500]}")
+                  f"prints {y!r}.\nArbiter ({verdicts[0] or 'NONE'} / {verdicts[1] or 'NONE'}):\n{verdict[:1200]}\n"
+                  f"Probe source:\n{(box / probe).read_text()[:2500]}")
         return result, report
 
     def diff_solutions(self):
@@ -1412,7 +1461,9 @@ class Run:
         facts = (f"Profile: {self.plan['profile']} ({self.plan.get('reason', '')})\n"
                  f"Tests passed: {passed}/{total}\nOpen failures: {[k for k, _ in fails][:10]}\n"
                  f"Given up on: {sorted(self.stuck)}\nExcluded wrong test checks: {sorted(self.disputed)}\n"
-                 f"Commits:\n{git(self.work, 'log', '--oneline', f'{start}..HEAD')[:3000]}\n"
+                 + (f"Vote / settle decisions:\n" + "\n".join(f"- {x}" for x in self.vote_log) + "\n"
+                    if self.vote_log else "")
+                 + f"Commits:\n{git(self.work, 'log', '--oneline', f'{start}..HEAD')[:3000]}\n"
                  f"Diff summary:\n{git(self.work, 'diff', '--stat', start, 'HEAD')[:2000]}")
         self.call("reporter", self.work, f"Facts of this run:\n{facts}", "final report")
         rep_file = self.work / ".mihenk" / "report.md"
