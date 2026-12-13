@@ -674,5 +674,214 @@ class VerdictTests(unittest.TestCase):
             self.assertIn("tester:R16: kept (test right vs model2)", seen[0])
 
 
+class GeneralizationTests(unittest.TestCase):
+    def test_heavy_keeps_two_solvers_on_existing_code_and_hashes_editable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, profile="heavy")
+            (r.work / "sol.sh").write_text("\n".join(f"# line {i}" for i in range(25)) + "\n")
+            r.forced_profile = "heavy"
+            r.phase_plan()
+            self.assertEqual(r.plan["solvers"], 2)
+            r.forced_profile = "medium"
+            r.phase_plan()
+            self.assertEqual(r.plan["solvers"], 0)
+            k1 = r.solver_key("msg", "a", base=r.work)
+            (r.work / "sol.sh").write_text("\n".join(f"# changed {i}" for i in range(25)) + "\n")
+            k2 = r.solver_key("msg", "a", base=r.work)
+            self.assertNotEqual(k1, k2)
+
+    def test_custom_config_and_build_dirs_excluded_from_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            (proj / "TASK.md").write_text("Task\n")
+            (proj / "sol.sh").write_text("# stub\n")
+            (proj / "basic.sh").write_text("exit 0\n")
+            (proj / "target").mkdir()
+            (proj / "target" / "huge.bin").write_text("big")
+            (proj / "build").mkdir()
+            (proj / "build" / "out.o").write_text("obj")
+            custom = proj / "custom.json"
+            custom.write_text(json.dumps({
+                "task": "TASK.md", "editable": ["sol.sh"], "basic_test": "sh basic.sh",
+                "test_template": "sh {file}", "parallel": 2
+            }))
+            args = types.SimpleNamespace(project=str(proj), config=str(custom), run_dir=str(Path(tmp) / "run"),
+                                         minutes=0, sandbox=False, score_cmd=None, no_budget=True, no_cache=True,
+                                         profile="heavy", question=None)
+            r = mihenk.Run(args)
+            r.dir.mkdir(parents=True)
+            r.make_workspace(r.work)
+            r.prepare_solvers()
+            for d in (r.work, r.dir / "sol_a"):
+                self.assertFalse((d / "custom.json").exists())
+                self.assertFalse((d / "target").exists())
+                self.assertFalse((d / "build").exists())
+
+    def test_context_saturation_caps_thinking_budget_at_floor(self):
+        import http.client
+        import http.server
+        import threading
+        import time
+
+        seen_budgets = []
+
+        class Up(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                j = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                seen_budgets.append(j.get("reasoning_budget"))
+                data = json.dumps({"usage": {"prompt_tokens": 7500, "completion_tokens": 10}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Up)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        proxy = mihenk.BudgetProxy(f"http://127.0.0.1:{up.server_address[1]}/v1", context_limit=10000)
+        proxy.budget = 8000
+        c = http.client.HTTPConnection("127.0.0.1", proxy.port)
+        body = b'{"messages": []}'
+        c.request("POST", "/v1/chat/completions", body=body, headers={"Content-Length": str(len(body))})
+        c.getresponse().read()
+        for _ in range(50):
+            if proxy.last_prompt_tokens == 7500:
+                break
+            time.sleep(0.02)
+        c.request("POST", "/v1/chat/completions", body=body, headers={"Content-Length": str(len(body))})
+        c.getresponse().read()
+        c.close()
+        self.assertEqual(seen_budgets, [8000, mihenk.FLOOR_BUDGET])
+        up.shutdown()
+        up.server_close()
+        proxy.server.shutdown()
+        proxy.server.server_close()
+
+    def test_subdirectory_tests_and_target_check_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, tester_file="tests/test_mihenk.sh", harness_file="tests/harness.sh",
+                         breaker_glob="tests/breaker_*.sh", target_check="sh check_target.sh")
+            (r.work / "check_target.sh").write_text("grep -q ok sol.sh\n")
+            (r.work / "sol.sh").write_text("ok\n")
+            (r.work / "tests").mkdir()
+            (r.work / "tests" / "test_mihenk.sh").write_text("echo 'PASSED 1/1'\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "base")
+
+            def break_check(w, msg):
+                (w / "tests" / "breaker_1.sh").write_text("echo 'FAILED: R9 bad'; exit 1\n")
+                return "BUG FOUND"
+
+            def fake_call(role, workdir, message, title, level=None, slot=0):
+                if role == "breaker":
+                    return break_check(Path(workdir), message)
+                if role == "referee":
+                    return "TEST_RIGHT"
+                if role == "worker":
+                    (Path(workdir) / "sol.sh").write_text("bad\n")
+                return ""
+            r.call = fake_call
+            r.assess = lambda *a, **k: 1
+            self.assertTrue(r.phase_breaker(1))
+            self.assertTrue((r.work / "tests" / "breaker_1.sh").exists())
+            tests_txt = "\n".join(f"- {c}" for _, c in r.collect_tests(r.work))
+            self.assertIn("sh check_target.sh", tests_txt)
+            r.fix("breaker_1:R9", "bug", tests_txt)
+            self.assertEqual((r.work / "sol.sh").read_text(), "ok\n")
+
+    def test_partial_crash_after_failed_line_counts_all_checks_failing_and_reverts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "basic.sh").write_text("sh sol.sh\n")
+            (r.work / "sol.sh").write_text("for i in $(seq 1 50); do echo 'FAILED: R16 x'; done; echo 'PASSED 50/100'\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "base")
+            self.assertEqual(r.score(r.work)[:2], (50, 100))
+
+            def partial_crash(w, msg):
+                (w / "sol.sh").write_text("echo 'FAILED: R16 x'; exit 139\n")
+            r.call = Fake(r, {"worker": partial_crash})
+            r.assess = lambda *a, **k: 1
+            r.fix("basic:R16", "bug", "- sh basic.sh")
+            self.assertIn("PASSED 50/100", (r.work / "sol.sh").read_text())
+
+    def test_faster_solver_wins_when_rules_and_checks_tie(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "basic.sh").write_text("sh sol.sh\n")
+            for name, body in (("a", "sleep 1.1; echo 'PASSED 10/10'"), ("b", "echo 'PASSED 10/10'")):
+                d = r.dir / f"sol_{name}"
+                shutil.copytree(r.work, d)
+                (d / "sol.sh").write_text(body + "\n")
+            self.assertLess(r.rank(r.dir / "sol_b")[0], r.rank(r.dir / "sol_a")[0])
+            r.vote = lambda *a, **k: None
+            r.diff_solutions = lambda: None
+            r.distinguish = lambda kept: None
+            r.distinguish_model = lambda: None
+            r.evaluate_solvers(["a", "b"])
+            self.assertNotIn("sleep", (r.work / "sol.sh").read_text())
+
+    def test_parallel_solvers_receive_distinct_architectural_lenses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, profile="heavy")
+            ma = r.solver_message("a")
+            mb = r.solver_message("b")
+            self.assertNotEqual(ma, mb)
+            self.assertIn("Design focus:", ma)
+            self.assertIn("Design focus:", mb)
+            self.assertNotEqual(r.solver_key(ma, "a", base=r.work), r.solver_key(mb, "b", base=r.work))
+
+    def test_distinguish_requires_two_agreeing_arbiters_and_checks_model2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            for n, body in (("a", "echo one"), ("b", "echo two")):
+                d = r.dir / f"sol_{n}"
+                shutil.copytree(r.work, d)
+                (d / "sol.sh").write_text(body + "\n")
+            verdicts = iter(["A", "B"])
+
+            def split_call(role, workdir, message, title, level=None, slot=0):
+                if role == "distinguisher":
+                    (Path(workdir) / "probe_mihenk.sh").write_text("sh sol.sh\n")
+                    return ""
+                return next(verdicts)
+            r.call = split_call
+            r.distinguish("a")
+            self.assertEqual(r.extra_bugs, [])
+
+            (r.dir / "private").mkdir(parents=True, exist_ok=True)
+            (r.dir / "private" / "model2_mihenk.sh").write_text("echo right\n")
+            (r.work / "sol.sh").write_text("echo wrong\n")
+
+            def model_call(role, workdir, message, title, level=None, slot=0):
+                if role == "distinguisher":
+                    (Path(workdir) / "probe_mihenk.sh").write_text("sh sol.sh\n")
+                    return ""
+                return "B"
+            r.call = model_call
+            r.distinguish_model()
+            self.assertIn("probe:model_1", r.extra_meta)
+            self.assertEqual([k for k, _ in r.extra_bugs], ["probe:model_1"])
+            (r.work / "sol.sh").write_text("echo right\n")
+            self.assertTrue(r.extra_resolved("probe:model_1"))
+
+    def test_goal_verdict_warns_when_diff_is_truncated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "sol.sh").write_text("# " + "a" * 13000 + "\n")
+            seen = []
+
+            def fake_call(role, workdir, message, title, level=None, slot=0):
+                seen.append(message)
+                return "DONE\n"
+            r.call = fake_call
+            first, _ = r.goal_verdict()
+            self.assertEqual(first, "DONE")
+            self.assertIn("diff truncated at 12000", seen[0])
+            self.assertIn("sol.sh", seen[0])
+
+
 if __name__ == "__main__":
     unittest.main()

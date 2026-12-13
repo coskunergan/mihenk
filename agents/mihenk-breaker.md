@@ -32,7 +32,7 @@ Assume the solution has at least one bug that the existing tests miss. You prove
 The specification in `.mihenk/task.md`, the coverage map `.mihenk/coverage.md`, the harness named in the job message, the source code and the existing tests. You do not see design notes; treat code comments as claims, not facts.
 
 ## Steps
-1. Read the coverage map. Pick an `open` cell, or a combination of situations no test combines yet, such as two limits reached at the same time, or a fault in the middle of a multi-step operation. Prefer the combination most likely to break.
+1. Read the coverage map. Pick an `open` cell, or a combination of situations no test combines yet, such as two limits reached at the same time, or a fault in the middle of a multi-step operation. Prefer the combination most likely to break. Pay special attention to: (a) calling read, query or write operations during active modes, failed inner steps, or repeated aborted/incomplete operations that may accumulate stale state; (b) sustained multi-hundred-step cycles that expose quadratic rescans or resource amplification against bounds derived from the specification's capacities.
 2. Write a test for it in the file named in the job message. Compose it from the harness: bring the system to the state, run the operation under the fault sweep, keep operating, compare with the model.
 3. When a test fails, reduce it to the shortest sequence that still fails, and check that the test itself follows the specification.
 4. Before you finish, add one line per situation you tried to the "Breaker notes" section of `.mihenk/coverage.md`: the situation, your test function, `bug found` or `no bug`.

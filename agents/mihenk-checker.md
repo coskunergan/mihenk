@@ -18,7 +18,7 @@ The task in `.mihenk/task.md`, the change (a diff in the job message) and the te
 
 ## Steps
 1. List what the task asks for, item by item.
-2. For each item, find the code that does it. Note items with no code or only partial code.
+2. For each item, find the code that does it. Note items with no code or only partial code. If the diff in the job message is truncated, read the editable source files directly in the workspace before judging any item.
 3. Check whether the tests exercise each item. An item without a test is a risk even if the code looks right.
 
 ## Rules

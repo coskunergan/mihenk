@@ -34,6 +34,7 @@ The job message, the specification in `.mihenk/task.md`, the source code, and `.
 ## Rules
 - Work in English: your notes, files, test messages and reports are in English even when the task is written in another language. Quote the task's own words verbatim when you refer to them.
 - Edit the real source file. Do not work in a copy and do not create copies of it.
+- After every edit to a source file, run the finish criterion or build command immediately before reading more files or starting a new hypothesis. Real execution overrides mental simulation.
 - Test files are not yours to change. If you believe a test contradicts the specification, quote the sentence of the specification in your report.
 - If the fix needs a change to the overall design (data layout, recovery, space management), stop and report `DESIGN QUESTION:` with the failing case and why the current design cannot handle it.
 - If after about ten of your steps you have no change that reduces the failures, stop: write to `.mihenk/handoff.md` what you know, what you tried and what you would try next.

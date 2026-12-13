@@ -36,10 +36,18 @@ from pathlib import Path
 
 ROLE_TIMEOUT = {"tester": 45, "solver": 30, "worker": 25, "breaker": 25, "architect": 20, "referee": 15,
                 "assessor": 3, "planner": 3, "reviewer": 20, "merger": 20, "distinguisher": 20, "arbiter": 10,
-                "checker": 10, "reporter": 10, "coder": 120, "modeler": 25}  # minutes
+                "checker": 10, "reporter": 10, "coder": 180, "modeler": 25}  # minutes
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 PASSED = re.compile(r"PASSED\s+(\d+)\s*/\s*(\d+)")
 FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
+BUILD_DIRS = ("target", "build", ".pio", "CMakeFiles", "node_modules", "__pycache__")
+SOLVER_FOCUS = {
+    "a": ("Design focus: favour the most direct state representation and explicit invariant checks with minimal "
+          "moving parts."),
+    "b": ("Design focus: favour asymptotic speed under long or repeated operation/restart sequences and low per-item "
+          "resource overhead within the specification's budgets (use compact state/indexing rather than repeated full "
+          "scans or high amplification)."),
+}
 
 
 # Thinking budget (tokens) per difficulty level. A short difficulty check sets the level of each job;
@@ -76,7 +84,7 @@ class BudgetProxy:
     """Small HTTP proxy between OpenCode and the model server. It adds `reasoning.max_tokens`
     (the current job's thinking budget) to every chat request and counts the tokens used."""
 
-    def __init__(self, upstream):
+    def __init__(self, upstream, context_limit=None):
         u = urllib.parse.urlparse(upstream)
         self.https = u.scheme == "https"
         self.host, self.port_up = u.hostname, u.port or (443 if self.https else 80)
@@ -85,6 +93,8 @@ class BudgetProxy:
         self.budget = None
         self.job_cap = None      # total thinking allowed for the current job
         self.job_used = 0
+        self.context_limit = context_limit
+        self.last_prompt_tokens = 0
         self.usage = {"requests": 0, "reasoning": 0, "completion": 0, "prompt": 0}
         proxy = self
 
@@ -172,6 +182,8 @@ class BudgetProxy:
                             b = proxy.budget
                             if proxy.job_cap is not None and proxy.job_used >= proxy.job_cap:
                                 b = min(b, FLOOR_BUDGET)
+                            if proxy.context_limit and proxy.last_prompt_tokens >= int(0.70 * proxy.context_limit):
+                                b = min(b, FLOOR_BUDGET)
                         j["reasoning"] = {"max_tokens": b}
                         j["reasoning_budget"] = b
                         body = json.dumps(j).encode()
@@ -211,6 +223,8 @@ class BudgetProxy:
                 r = streamed_reasoning or plain_reasoning
             with self.lock:
                 self.usage["requests"] += 1
+                if u.get("prompt_tokens"):
+                    self.last_prompt_tokens = u["prompt_tokens"]
                 self.usage["prompt"] += u.get("prompt_tokens", 0)
                 self.usage["completion"] += u.get("completion_tokens", 0)
                 self.usage["reasoning"] += r
@@ -220,8 +234,8 @@ class BudgetProxy:
 class Run:
     def __init__(self, args):
         self.project = Path(args.project).resolve()
-        cfg_path = Path(args.config) if args.config else self.project / "mihenk.json"
-        self.cfg = json.loads(cfg_path.read_text())
+        self.cfg_path = (Path(args.config) if args.config else self.project / "mihenk.json").resolve()
+        self.cfg = json.loads(self.cfg_path.read_text())
         self.cfg.setdefault("task", "TASK.md")
         # Roles that run one at a time use the full-context model (256K): in the first heavy run the worker,
         # architect and breaker reached 106-113K of a 128K window. Only roles that run at the same time use the
@@ -302,13 +316,14 @@ class Run:
             text = self.ensure_model(text, role_model, self.cfg.get("context", 262144))
         base = self.base_url(text)
         slots = max(1, int(self.cfg.get("parallel", 1)))
+        ctx_lim = int(self.cfg.get("context_parallel" if slots > 1 else "context", self.cfg.get("context", 262144)))
         for k in range(slots):
             home = self.dir / ("home" if k == 0 else f"home{k}")
             cfg_dir = home / ".config" / "opencode"
             (cfg_dir / "agents").mkdir(parents=True, exist_ok=True)
             slot_text = text
             if base and self.budgets:
-                proxy = BudgetProxy(base.group(1))
+                proxy = BudgetProxy(base.group(1), context_limit=ctx_lim)
                 self.proxies.append(proxy)
                 slot_text = (text[:base.start()] + f'"baseURL": "http://127.0.0.1:{proxy.port}{proxy.path}"'
                              + text[base.end():])
@@ -397,8 +412,12 @@ class Run:
             raise errors[0]
         return results
 
+    def ws_ignore(self, *extra):
+        return shutil.ignore_patterns(".git", "mihenk.json", self.cfg_path.name, *BUILD_DIRS,
+                                      *self.cfg.get("exclude_dirs", []), *extra)
+
     def make_workspace(self, path):
-        shutil.copytree(self.project, path, ignore=shutil.ignore_patterns("mihenk.json", ".git"))
+        shutil.copytree(self.project, path, ignore=self.ws_ignore())
         (path / ".mihenk").mkdir(exist_ok=True)
         shutil.copy(self.project / self.cfg["task"], path / ".mihenk" / "task.md")
         git(path, "init", "-q")
@@ -438,9 +457,13 @@ class Run:
         proxy = self.proxies[slot] if self.proxies else None
         home = self.homes[slot] if self.homes else self.home
         if proxy:
-            proxy.budget = BUDGET_LEVELS[level]
-            proxy.job_cap = JOB_FACTOR * BUDGET_LEVELS[level]
-            proxy.job_used = 0
+            with proxy.lock:
+                proxy.budget = BUDGET_LEVELS[level]
+                proxy.job_cap = JOB_FACTOR * BUDGET_LEVELS[level]
+                proxy.job_used = 0
+                proxy.last_prompt_tokens = 0
+                proxy.context_limit = int(self.cfg.get("context_parallel" if self.in_parallel else "context",
+                                                       self.cfg.get("context", 262144)))
             before = dict(proxy.usage)
         minutes = min(ROLE_TIMEOUT[role], max(1, self.minutes_left()))
         model = (self.cfg.get("role_models", {}).get(role)
@@ -479,7 +502,12 @@ class Run:
         used = ""
         if proxy:
             d = {k: proxy.usage[k] - before[k] for k in before}
-            capped = " (job cap reached)" if proxy.job_used >= proxy.job_cap else ""
+            reasons = []
+            if proxy.job_used >= proxy.job_cap:
+                reasons.append("job cap reached")
+            if proxy.context_limit and proxy.last_prompt_tokens >= int(0.70 * proxy.context_limit):
+                reasons.append("context saturation floor")
+            capped = f" ({', '.join(reasons)})" if reasons else ""
             used = (f", level {level} ({BUDGET_LEVELS[level]} tokens/request, {proxy.job_cap} per job{capped}), "
                     f"{d['requests']} requests, "
                     f"thinking {d['reasoning']}, output {d['completion']}")
@@ -490,15 +518,19 @@ class Run:
 
     def bwrap(self, workdir, home=None):
         home = home or self.home
+        cargo = Path.home() / ".cargo"
+        rustup = Path.home() / ".rustup"
         return ["bwrap", "--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev",
                 "--proc", "/proc", "--tmpfs", "/home", "--tmpfs", "/tmp",
                 *(["--tmpfs", "/data"] if Path("/data").exists() else []),
                 "--bind", str(home), "/home/mihenk",
                 *(["--ro-bind", str(Path.home() / ".opencode"), "/home/mihenk/.opencode"]
                   if (Path.home() / ".opencode").exists() else []),
+                *(["--ro-bind", str(cargo), "/home/mihenk/.cargo"] if cargo.exists() else []),
+                *(["--ro-bind", str(rustup), "/home/mihenk/.rustup"] if rustup.exists() else []),
                 "--bind", str(workdir), "/home/mihenk/proje", "--chdir", "/home/mihenk/proje",
                 "--clearenv", "--setenv", "HOME", "/home/mihenk",
-                "--setenv", "PATH", "/home/mihenk/.opencode/bin:/usr/local/bin:/usr/bin:/bin",
+                "--setenv", "PATH", "/home/mihenk/.cargo/bin:/home/mihenk/.opencode/bin:/usr/local/bin:/usr/bin:/bin",
                 "--setenv", "LANG", "C.UTF-8", "--setenv", "TERM", "dumb"]
 
     # ---------- tests and score ----------
@@ -509,10 +541,15 @@ class Run:
     def collect_tests(self, path):
         tests = [("basic", self.cfg["basic_test"])]
         tests += [(name, cmd) for name, cmd in self.cfg.get("extra_tests", [])]
+        tc = self.cfg.get("target_check")
+        if isinstance(tc, str) and tc:
+            tests.append(("target_check", tc))
+        elif isinstance(tc, list):
+            tests += [(name, cmd) for name, cmd in tc]
         if (path / self.cfg["tester_file"]).exists():
             tests.append(("tester", self.test_cmd(self.cfg["tester_file"])))
         for f in sorted(path.glob(self.cfg["breaker_glob"])):
-            tests.append((f.stem, self.test_cmd(f.name)))
+            tests.append((f.stem, self.test_cmd(str(f.relative_to(path)))))
         return tests
 
     def score(self, path, tests=None):
@@ -529,7 +566,9 @@ class Run:
             if name in self.disputed:
                 continue    # a whole test judged wrong (a removed breaker test) counts for nothing
             m = PASSED.findall(out)
-            if m:
+            aborted = code == 124 or code < 0 or code >= 128
+            truncated = not m and (aborted or name in self.known_totals)
+            if m and not aborted:
                 a, b = map(int, m[-1])
                 self.known_totals[name] = max(b, self.known_totals.get(name, 0))
                 # checks of excluded rules count neither as failing nor as passing
@@ -537,13 +576,17 @@ class Run:
                 b -= min(gone, b - a)
             elif FAILED.search(out):
                 nf = sum(1 for rule, _ in FAILED.findall(out) if f"{name}:{rule}" not in self.disputed)
-                b = max(self.known_totals.get(name, 0), nf)
-                a = b - nf
-            elif code == 0:
+                if not aborted and name not in self.known_totals:
+                    b = nf
+                    a = 0
+                else:
+                    b = max(self.known_totals.get(name, 1), nf, 1)
+                    a = 0
+            elif code == 0 and not truncated:
                 a, b = 1, 1
             else:
-                # the test crashed, timed out or did not build: all its checks count as failing, otherwise a crash
-                # would look like an improvement (1 failing check instead of 54)
+                # the test crashed, timed out, exited early, or did not build: all its checks count as failing,
+                # otherwise a crash would look like an improvement (1 failing check instead of 54)
                 b = max(self.known_totals.get(name, 1), 1)
                 a = 0
             passed, total = passed + a, total + b
@@ -556,7 +599,7 @@ class Run:
                         continue
                     seen.add(key)
                     failures.append((key, f"$ {cmd}\nFAILED: {rule}{rest}"))
-            elif code != 0:
+            if (truncated or (not fails and code != 0)) and not any(k == name for k, _ in failures):
                 failures.append((f"{name}", f"$ {cmd}\n{out[-1500:]}"))
         return passed, total, failures
 
@@ -582,11 +625,12 @@ class Run:
         return self.role_key("mihenk-tester.md", message)
 
     def hash_files(self, h, base, skip=()):
-        """Project files into a cache key; version control data and the run config stay out."""
+        """Project files into a cache key; version control data, build caches and the run config stay out."""
+        ignored = {".git", ".mihenk", *BUILD_DIRS, *self.cfg.get("exclude_dirs", ())}
         for f in sorted(base.rglob("*")):
             rel = f.relative_to(base)
-            if (f.is_file() and rel.parts[0] not in (".git", ".mihenk") and f.name != "mihenk.json"
-                    and str(rel) not in skip):
+            if (f.is_file() and rel.parts[0] not in ignored
+                    and f.name not in ("mihenk.json", self.cfg_path.name) and str(rel) not in skip):
                 h.update(str(rel).encode())
                 h.update(f.read_bytes())
 
@@ -611,6 +655,9 @@ class Run:
         return any((self.work / f).exists() and len((self.work / f).read_text(errors="replace").strip().splitlines()) > 20
                    for f in self.cfg["editable"])
 
+    def use_reference_model(self):
+        return bool(self.cfg.get("reference_model", not self.existing_code()))
+
     def phase_plan(self):
         """The planner reads the task and picks a profile. The script then applies a few fixed rules."""
         name = self.forced_profile
@@ -634,8 +681,10 @@ class Run:
         if name not in PROFILES:
             name, reason = "heavy", f"unknown profile {name!r}"
         self.plan = {"profile": name, **PROFILES[name], "reason": reason}
-        if self.existing_code():
-            self.plan["solvers"] = 0      # existing code is changed in place
+        if self.existing_code() and self.plan["profile"] != "heavy":
+            self.plan["solvers"] = 0      # light/medium edit in place; heavy still compares two independent branches
+        if "solvers" in self.cfg:
+            self.plan["solvers"] = int(self.cfg["solvers"])
         self.log(f"profile {name}: {reason}", plan=self.plan)
 
     def task_text(self):
@@ -658,8 +707,7 @@ class Run:
 
     def phase_tester(self, slot=0, level=None):
         f, m = self.cfg["tester_file"], self.cfg["model_file"]
-        model_cmd = self.model_cmd()
-        need_model = not self.existing_code()
+        need_model = self.use_reference_model()
         if not need_model:
             # a change to existing code: test the requested behaviour, no full model of the whole module
             message = (f"The code already exists. The task describes a change or a bug. Write a test into `{f}` that checks "
@@ -668,6 +716,7 @@ class Run:
                        f"values from the task and the interface, and keep every check within what the task requires.\n"
                        f"The test is built and run with: {self.test_cmd(f)}")
         else:
+            model_cmd = self.model_cmd()
             message = (f"Write the test into `{f}`, the harness into `{self.cfg['harness_file']}` (the test includes it) "
                        f"and the reference model into `{m}`. Write the coverage map to `.mihenk/coverage.md`.\n"
                        f"The test is built and run against the solution with: {self.test_cmd(f)}\n"
@@ -731,15 +780,17 @@ class Run:
         # hash the solver's own copy, made before the tester wrote: the shared workspace changes while the
         # tester runs at the same time, which made the key depend on timing
         base = base or self.work
-        skip = {self.cfg["tester_file"], self.cfg["harness_file"], self.cfg["model_file"], *self.cfg["editable"]}
+        skip = {self.cfg["tester_file"], self.cfg["harness_file"], self.cfg["model_file"]}
         self.hash_files(h, base, skip)
         return h.hexdigest()[:16]
 
-    def solver_message(self):
+    def solver_message(self, name=None):
         tests_txt = "\n".join(f"- {c}" for _, c in self.collect_tests(self.work))
+        focus = (f"\n{SOLVER_FOCUS[name]}"
+                 if name in SOLVER_FOCUS and int(self.plan.get("solvers", 2)) > 1 else "")
         return (f"Write the solution in: {', '.join(self.cfg['editable'])}.\n"
                 f"Basic test: {self.cfg['basic_test']}\n"
-                f"Other tests you may run:\n{tests_txt}")
+                f"Other tests you may run:\n{tests_txt}{focus}")
 
     def prepare_solvers(self):
         """Copies of the project for each solver, made before the tester writes, so solvers stay independent."""
@@ -748,7 +799,7 @@ class Run:
             d = self.dir / f"sol_{name}"
             if d.exists():
                 shutil.rmtree(d)
-            shutil.copytree(self.work, d)
+            shutil.copytree(self.work, d, ignore=self.ws_ignore())
         return names
 
     def run_solver(self, name, msg, level, slot=0):
@@ -771,23 +822,26 @@ class Run:
         """Run the solvers (unless already run) and keep the better solution."""
         if names is None:
             names = self.prepare_solvers()
-            msg = self.solver_message()
-            lvl = self.assess("solver", msg, "solver")
-            self.parallel([(self.run_solver, {"name": n, "msg": msg, "level": lvl}) for n in names])
+            lvl = self.assess("solver", msg or self.solver_message("a"), "solver")
+            self.parallel([(self.run_solver, {"name": n, "msg": msg or self.solver_message(n), "level": lvl})
+                           for n in names])
         self.evaluate_solvers(names)
 
     def copy_tests_to(self, d):
         """Every solution is judged by the same, current tests."""
         for name in (self.cfg["tester_file"], self.cfg["harness_file"]):
             if (self.work / name).exists():
+                (d / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(self.work / name, d / name)
 
     def rank(self, d):
         """Ranking key of a solution: fewest failing rules first (one bug can fail thousands of checks in long
-        random sequences), then fewest failing checks, then the highest pass ratio."""
+        random sequences), then fewest failing checks, then highest pass ratio, then fastest runtime (seconds)."""
+        t0 = time.time()
         p, t_, fails = self.score(d)
+        elapsed = time.time() - t0
         rules = len({k for k, _ in fails})
-        return (rules, t_ - p, -(p / max(t_, 1))), p, t_
+        return (rules, t_ - p, -(p / max(t_, 1)), int(elapsed)), p, t_
 
     def evaluate_solvers(self, names):
         dirs = {n: self.dir / f"sol_{n}" for n in names}
@@ -817,6 +871,8 @@ class Run:
                  ranking={n: list(k) for k, n, _ in results})
         if len(names) == 2 and self.minutes_left() > 30:
             self.distinguish(best_name)
+        if self.use_reference_model() and self.minutes_left() > 30:
+            self.distinguish_model()
 
     def model_cmd(self, model=None):
         """The test command with the editable source replaced by a model (the tester's, by default).
@@ -867,7 +923,7 @@ class Run:
         d = self.dir / "modeler"
         if d.exists():
             shutil.rmtree(d)
-        shutil.copytree(self.work, d)   # made before the tester writes: the modeler never sees its files
+        shutil.copytree(self.work, d, ignore=self.ws_ignore())   # made before the tester writes: the modeler never sees its files
         return d
 
     def run_modeler(self, slot=0):
@@ -879,15 +935,16 @@ class Run:
                f"copy it over `{ed}` in this directory and run: {self.cfg['basic_test']}")
         cache = self.cache_root / f"modeler-{self.role_key('mihenk-modeler.md', msg)}"
         if self.use_cache and (cache / m2).exists():
+            (d / m2).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(cache / m2, d / m2)
             self.log(f"modeler reused from cache {cache.name}")
         else:
             self.call("modeler", d, msg, "modeler", level=ROLE_START["modeler"], slot=slot)
             if self.model2_builds(d):
                 cache.mkdir(parents=True, exist_ok=True)
-                shutil.copy(d / m2, cache / m2)
+                self.cache_copy([m2], d, cache)
         if (d / m2).exists():
-            (self.dir / "private").mkdir(exist_ok=True)
+            (self.dir / "private" / m2).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(d / m2, self.dir / "private" / m2)
 
     def model2_builds(self, d):
@@ -896,7 +953,7 @@ class Run:
             return False
         box = self.dir / "model2_check"
         shutil.rmtree(box, ignore_errors=True)
-        shutil.copytree(d, box, ignore=shutil.ignore_patterns(".git"))
+        shutil.copytree(d, box, ignore=self.ws_ignore())
         shutil.copy(m2, box / ed)
         try:
             r = subprocess.run(self.cfg["basic_test"], shell=True, cwd=box, capture_output=True, text=True,
@@ -916,11 +973,13 @@ class Run:
         current tests."""
         d = self.dir / "vote" / re.sub(r"\W+", "_", label)
         shutil.rmtree(d, ignore_errors=True)
-        shutil.copytree(self.work, d, ignore=shutil.ignore_patterns(".git"))
+        shutil.copytree(self.work, d, ignore=self.ws_ignore())
         if src.is_dir():
             for f in self.cfg["editable"]:
+                (d / f).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(src / f, d / f)
         else:
+            (d / self.cfg["editable"][0]).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(src, d / self.cfg["editable"][0])
         return d
 
@@ -986,9 +1045,9 @@ class Run:
     def hide_model(self):
         """The model leaves the project, so that no solver can copy it."""
         m = self.work / self.cfg["model_file"]
-        private = self.dir / "private"
-        private.mkdir(exist_ok=True)
-        shutil.move(str(m), private / m.name)
+        dst = self.dir / "private" / self.cfg["model_file"]
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(m), str(dst))
 
     def judge(self, key, text, file, note=""):
         """Two independent referees. 'right' or 'wrong' when they agree, 'split' when they do not:
@@ -1013,7 +1072,7 @@ class Run:
         """A copy of the workspace without the solution source, for roles that judge the specification only."""
         d = self.dir / name
         shutil.rmtree(d, ignore_errors=True)
-        shutil.copytree(self.work, d, ignore=shutil.ignore_patterns(".git"))
+        shutil.copytree(self.work, d, ignore=self.ws_ignore())
         for f in self.cfg["editable"]:
             (d / f).unlink(missing_ok=True)
         return d
@@ -1057,7 +1116,7 @@ class Run:
             return key not in self.disputed and test not in self.disputed
         self.validated.add(key)
         file = self.cfg["tester_file"] if test == "tester" else next(
-            (p.name for p in self.work.glob(self.cfg["breaker_glob"]) if p.stem == test), test)
+            (str(p.relative_to(self.work)) for p in self.work.glob(self.cfg["breaker_glob"]) if p.stem == test), test)
         result, report = self.judge(key, text, file)
         if result == "right":
             return True
@@ -1098,9 +1157,9 @@ class Run:
         probe = "probe_mihenk" + Path(self.cfg["tester_file"]).suffix
         box = self.dir / name
         shutil.rmtree(box, ignore_errors=True)
-        shutil.copytree(self.work, box, ignore=shutil.ignore_patterns(".git"))
+        shutil.copytree(self.work, box, ignore=self.ws_ignore())
         for n, d in (("a", dir_a), ("b", dir_b)):
-            shutil.copytree(d, box / f"cand_{n}", ignore=shutil.ignore_patterns(".git", ".mihenk"))
+            shutil.copytree(d, box / f"cand_{n}", ignore=self.ws_ignore(".mihenk"))
         build = {n: f"cd cand_{n} && cp ../{probe} . && {self.test_cmd(probe)}" for n in ("a", "b")}
         self.call("distinguisher", box,
                   f"Solutions: cand_a/ and cand_b/ (full project copies; the files that differ: "
@@ -1118,7 +1177,10 @@ class Run:
                 outs[n] = (r.stdout + r.stderr).splitlines()
             except subprocess.TimeoutExpired:
                 outs[n] = ["timeout"]
-        sel = {n: [(i, x) for i, x in enumerate(outs[n]) if marker is None or x.startswith(marker)] for n in outs}
+        sel = {n: ([(0, f"{marker} <timeout after {self.cfg['test_timeout']}s>")]
+                   if marker and outs[n] == ["timeout"]
+                   else [(i, x) for i, x in enumerate(outs[n]) if marker is None or x.startswith(marker)])
+               for n in outs}
         if marker and not sel["a"]:
             self.log(f"distinguisher's probe prints no {marker} line")
             return None
@@ -1149,15 +1211,23 @@ class Run:
         self.log(f"outputs differ at line {i + 1} (A: {x[:60]} | B: {y[:60]}); {name} says {first or 'NONE'}")
         return first, verdict
 
+    def arbitrate_pair(self, box, probe, i, x, y, outs):
+        return self.parallel([(self.arbitrate, {"box": box, "probe": probe, "i": i, "x": x, "y": y,
+                                                "outs": outs, "name": f"arbiter_{n}"}) for n in ("1", "2")])
+
     def distinguish(self, kept):
-        """S*-style: ask for a probe whose output differs between the two solutions; an arbiter decides
+        """S*-style: ask for a probe whose output differs between the two solutions; two arbiters decide
         which output the specification requires. A wrong kept solution gets the scenario as a bug."""
         found = self.probe_diff("distinguish", self.dir / "sol_a", self.dir / "sol_b")
         if not found:
             return
         box, probe, i, x, y, outs = found
-        first, verdict = self.arbitrate(box, probe, i, x, y, outs)
-        first = first or "OPEN"
+        pairs = self.arbitrate_pair(box, probe, i, x, y, outs)
+        verdicts = [v for v, _ in pairs]
+        if verdicts[0] != verdicts[1] or verdicts[0] not in ("A", "B", "NEITHER"):
+            return
+        first = verdicts[0]
+        verdict = pairs[0][1] or ""
         wrong = {"A": "b", "B": "a", "NEITHER": "both"}.get(first)
         if wrong in (kept, "both"):
             key = f"probe:{i + 1}"
@@ -1166,7 +1236,35 @@ class Run:
                                     "good": None if wrong == "both" else other}
             self.extra_bugs.append((key, f"A distinguishing scenario shows a bug in the current solution.\n"
                                          f"Probe output line {i + 1}: current solution prints {mine!r}.\n"
-                                         f"Arbiter (judged against the specification):\n{verdict[:1200]}"))
+                                         f"Arbiters (judged against the specification):\n{verdict[:1200]}"))
+
+    def distinguish_model(self):
+        """Cross-check the kept solution against the modeler's independent model on normal, in-capacity
+        functional behaviour (no fault injection or overflow), so shared solver/tester misreadings surface."""
+        m2 = self.dir / "private" / self.cfg["model2_file"]
+        if not m2.exists():
+            return
+        mdir = self.impl_dir("model2_probe", m2)
+        focus = ("Compare normal functional behaviour within the specification's stated limits (no hardware fault "
+                 "injection and no exceeding capacity): active stateful modes/lifecycles interacting with other "
+                 "operations, boundary arguments, ordering, and error codes.")
+        try:
+            found = self.probe_diff("distinguish_model", self.work, mdir, focus=focus)
+        finally:
+            shutil.rmtree(mdir, ignore_errors=True)
+        if not found:
+            return
+        box, probe, i, x, y, outs = found
+        pairs = self.arbitrate_pair(box, probe, i, x, y, outs)
+        verdicts = [v for v, _ in pairs]
+        verdict = next((rep for v, rep in pairs if v in ("B", "NEITHER")), pairs[0][1] or "")
+        if verdicts in (["B", "B"], ["NEITHER", "NEITHER"]):
+            key = f"probe:model_{i + 1}"
+            self.extra_meta[key] = {"file": probe, "source": (box / probe).read_text(), "line": i, "bad": x,
+                                    "good": None if verdicts[0] == "NEITHER" else y}
+            self.extra_bugs.append((key, f"A functional comparison against the independent model shows a bug in the "
+                                         f"current solution.\nProbe output line {i + 1}: current solution prints "
+                                         f"{x!r}.\nArbiters (judged against the specification):\n{verdict[:1200]}"))
 
     def settle(self, key, text, model_dir, other_dir):
         """Is a test check right? The tester's model passes it, another implementation fails it. Instead of
@@ -1184,8 +1282,7 @@ class Run:
         if not found:
             return "undecided", ""
         box, probe, i, x, y, outs = found
-        pairs = self.parallel([(self.arbitrate, {"box": box, "probe": probe, "i": i, "x": x, "y": y,
-                                                 "outs": outs, "name": f"arbiter_{n}"}) for n in ("1", "2")])
+        pairs = self.arbitrate_pair(box, probe, i, x, y, outs)
         verdicts = [v for v, _ in pairs]
         # A is the tester's model: both arbiters must agree. Missing/timeout output (None) or disagreement -> undecided.
         if verdicts == ["A", "A"]:
@@ -1297,7 +1394,7 @@ class Run:
         if key.startswith("probe:") and meta:
             box = self.dir / "probe_check"
             shutil.rmtree(box, ignore_errors=True)
-            shutil.copytree(self.work, box, ignore=shutil.ignore_patterns(".git"))
+            shutil.copytree(self.work, box, ignore=self.ws_ignore())
             (box / meta["file"]).write_text(meta["source"])
             try:
                 r = subprocess.run(self.test_cmd(meta["file"]), shell=True, cwd=box, capture_output=True, text=True,
@@ -1320,11 +1417,14 @@ class Run:
 
     def protected(self):
         return [f for f in [self.cfg["tester_file"], self.cfg["harness_file"]]
-                + [p.name for p in self.work.glob(self.cfg["breaker_glob"])] if (self.work / f).exists()]
+                + [str(p.relative_to(self.work)) for p in self.work.glob(self.cfg["breaker_glob"])]
+                if (self.work / f).exists()]
 
     def phase_breaker(self, round_no):
-        before = {p.name for p in self.work.glob(self.cfg["breaker_glob"])}
-        bfile = f"breaker_{round_no}{Path(self.cfg['tester_file']).suffix}"
+        before = {str(p.relative_to(self.work)) for p in self.work.glob(self.cfg["breaker_glob"])}
+        tpath = Path(self.cfg["tester_file"])
+        bfile = str(tpath.parent / f"breaker_{round_no}{tpath.suffix}")
+        (self.work / bfile).parent.mkdir(parents=True, exist_ok=True)
         harness = self.cfg["harness_file"]
         report = self.call("breaker", self.work,
                            f"Find a violation the current tests miss. Name your test file `{bfile}`.\n"
@@ -1332,7 +1432,7 @@ class Run:
                            + f" and the coverage map `.mihenk/coverage.md`.\n"
                            f"It is built and run with: {self.test_cmd(bfile)}",
                            f"breaker {round_no}")
-        new = {p.name for p in self.work.glob(self.cfg["breaker_glob"])} - before
+        new = {str(p.relative_to(self.work)) for p in self.work.glob(self.cfg["breaker_glob"])} - before
         undone = self.revert_tracked()   # the breaker only adds its test: source, tests and harness stay as they were
         if undone:
             self.log(f"breaker changed {undone[:5]}; reverted")
@@ -1360,7 +1460,11 @@ class Run:
 
     def goal_verdict(self):
         start = git(self.work, "rev-list", "--max-parents=0", "HEAD").strip()
-        diff = git(self.work, "diff", start, "--", *self.cfg["editable"])[:12000]
+        full_diff = git(self.work, "diff", start, "--", *self.cfg["editable"])
+        diff = full_diff[:12000]
+        if len(full_diff) > 12000:
+            diff += (f"\n... [diff truncated at 12000 of {len(full_diff)} chars; read "
+                     f"{', '.join(self.cfg['editable'])} directly in the workspace to inspect the full code]")
         out = self.call("checker", self.work, f"The change (diff from the start of this run):\n{diff}", "goal check")
         first = last_word(out, ("DONE", "MISSING")) or "DONE"
         self.log(f"goal check: {first}")
@@ -1430,18 +1534,17 @@ class Run:
         if tester and solvers and len(self.homes) > 1:
             # independent work at the same time: the solvers start from the specification and the basic test
             names = self.prepare_solvers()
-            msg = self.solver_message()
-            lvl_s = self.assess("solver", msg, "solver")
-            new_code = not self.existing_code()
+            lvl_s = self.assess("solver", self.solver_message("a"), "solver")
+            new_code = self.use_reference_model()
             if new_code:
                 self.prepare_modeler()
             jobs = ([(self.phase_tester, {})] + ([(self.run_modeler, {})] if new_code else [])
-                    + [(self.run_solver, {"name": n, "msg": msg, "level": lvl_s}) for n in names])
+                    + [(self.run_solver, {"name": n, "msg": self.solver_message(n), "level": lvl_s}) for n in names])
             self.log(f"tester{', modeler' if new_code else ''} and {len(names)} solver(s) run at the same time")
             self.parallel(jobs)
-            self.phase_solvers(names=names, msg=msg)
+            self.phase_solvers(names=names)
         else:
-            if tester and not self.existing_code():
+            if tester and self.use_reference_model():
                 self.prepare_modeler()
                 self.phase_tester()
                 self.run_modeler()
