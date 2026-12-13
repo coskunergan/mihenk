@@ -355,10 +355,17 @@ class Run:
         own configuration."""
         prov, _, rest = model.partition("/")
         name = rest.split("#")[0]
-        if f'"{name}"' in text:
-            return text
         m = re.search(r'"' + re.escape(prov) + r'"\s*:\s*\{.*?"models"\s*:\s*\{', text, re.S)
         if not m:
+            return text
+        depth, end = 1, m.end()
+        while end < len(text) and depth > 0:
+            if text[end] == "{":
+                depth += 1
+            elif text[end] == "}":
+                depth -= 1
+            end += 1
+        if f'"{name}"' in text[m.end():end]:
             return text
         entry = (f'\n        "{name}": {{"name": "{name} (mihenk)", '
                  f'"limit": {{"context": {context}, "output": 65536}}}},')
@@ -402,12 +409,14 @@ class Run:
                     return
 
         threads = [threading.Thread(target=worker, args=(s,)) for s in range(min(len(self.homes), len(jobs)))]
-        for th in threads:
-            th.start()
-        for th in threads:
-            th.join()
-        self.in_parallel = False
-        self.aborting = False
+        try:
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+        finally:
+            self.in_parallel = False
+            self.aborting = False
         if errors:
             raise errors[0]
         return results
@@ -565,6 +574,8 @@ class Run:
                 out, code = f"timeout after {self.cfg['test_timeout']} s", 124
             if name in self.disputed:
                 continue    # a whole test judged wrong (a removed breaker test) counts for nothing
+            fails = FAILED.findall(out)
+            active_fails = [(rule, rest) for rule, rest in fails if f"{name}:{rule}" not in self.disputed]
             m = PASSED.findall(out)
             aborted = code == 124 or code < 0 or code >= 128
             truncated = not m and (aborted or name in self.known_totals)
@@ -572,10 +583,13 @@ class Run:
                 a, b = map(int, m[-1])
                 self.known_totals[name] = max(b, self.known_totals.get(name, 0))
                 # checks of excluded rules count neither as failing nor as passing
-                gone = sum(1 for rule, _ in FAILED.findall(out) if f"{name}:{rule}" in self.disputed)
-                b -= min(gone, b - a)
-            elif FAILED.search(out):
-                nf = sum(1 for rule, _ in FAILED.findall(out) if f"{name}:{rule}" not in self.disputed)
+                if fails and not active_fails:
+                    b = a
+                else:
+                    gone = len(fails) - len(active_fails)
+                    b -= min(gone, b - a)
+            elif fails:
+                nf = len(active_fails)
                 if not aborted and name not in self.known_totals:
                     b = nf
                     a = 0
@@ -590,12 +604,11 @@ class Run:
                 b = max(self.known_totals.get(name, 1), 1)
                 a = 0
             passed, total = passed + a, total + b
-            fails = FAILED.findall(out)
             if fails:
                 seen = set()
-                for rule, rest in fails:
+                for rule, rest in active_fails:
                     key = f"{name}:{rule}"
-                    if key in seen or key in self.disputed:
+                    if key in seen:
                         continue
                     seen.add(key)
                     failures.append((key, f"$ {cmd}\nFAILED: {rule}{rest}"))
@@ -765,6 +778,9 @@ class Run:
                                  f"Last output:\n{out[-1500:]}")
             p_, t_, fails = self.score(self.work, [("tester", self.test_cmd(f))])
             self.log(f"tester test on the current code: {p_}/{t_}, failing {[k for k, _ in fails][:8]}")
+        bad = self.revert_tracked(keep=[f, self.cfg["harness_file"], m])
+        if bad:
+            self.log(f"tester changed files outside its own: {bad[:5]}; reverted")
         if not cached:   # only a proven result is worth reusing
             cache.mkdir(parents=True, exist_ok=True)
             self.cache_copy([f] + extras, self.work, cache)
@@ -903,12 +919,18 @@ class Run:
         no FAILED line and exit code 0."""
         if not (self.work / self.cfg["model_file"]).exists():
             return False, "the model file is missing"
+        box = self.dir / "model_check"
+        shutil.rmtree(box, ignore_errors=True)
+        shutil.copytree(self.work, box, ignore=self.ws_ignore())
         try:
-            p = subprocess.run(self.model_cmd(), shell=True, cwd=self.work, capture_output=True, text=True,
-                               timeout=self.cfg["test_timeout"])
-            out, code = p.stdout + p.stderr, p.returncode
-        except subprocess.TimeoutExpired:
-            out, code = f"timeout after {self.cfg['test_timeout']} s", 124
+            try:
+                p = subprocess.run(self.model_cmd(), shell=True, cwd=box, capture_output=True, text=True,
+                                   timeout=self.cfg["test_timeout"])
+                out, code = p.stdout + p.stderr, p.returncode
+            except subprocess.TimeoutExpired:
+                out, code = f"timeout after {self.cfg['test_timeout']} s", 124
+        finally:
+            shutil.rmtree(box, ignore_errors=True)
         fails = len(FAILED.findall(out))
         pm = PASSED.findall(out)
         if pm:
@@ -1128,15 +1150,17 @@ class Run:
             if not self.tester_fix(key, text, file, report):
                 self.disputed.add(key)
                 return False
-            dirs = [d for d in (self.dir / "sol_a", self.dir / "sol_b") if d.exists()] or [self.work]
-            for d in dirs:
-                if d != self.work:
-                    self.copy_tests_to(d)    # judge with the fixed test
-            still = [dict(self.score(d)[2]).get(key) for d in dirs]
+            sol_dirs = [d for d in (self.dir / "sol_a", self.dir / "sol_b") if d.exists()]
+            for d in sol_dirs:
+                self.copy_tests_to(d)    # judge with the fixed test
+            cur_fail = dict(self.score(self.work)[2]).get(key)
+            if not cur_fail:
+                return False
+            still = [cur_fail] + [dict(self.score(d)[2]).get(key) for d in sol_dirs]
             if all(still):
                 # every solution still fails the fixed check: a shared bug or a fix that missed. The referees
                 # judge the fixed check once more instead of dropping it unjudged.
-                again, _ = self.judge(key, still[0], file)
+                again, _ = self.judge(key, cur_fail, file)
                 if again == "right":
                     self.log(f"{key} still fails after the tester fix, and the referees judge the fixed check right")
                     return True
@@ -1149,6 +1173,10 @@ class Run:
             self.disputed.add(test)
             self.log(f"removed wrong breaker test {file}")
         return False
+
+    @staticmethod
+    def probe_lines(r):
+        return (r.stdout if r.stdout.strip() else r.stderr).splitlines()
 
     def probe_diff(self, name, dir_a, dir_b, focus="", marker=None):
         """The distinguisher writes a probe whose output differs between two implementations (full project
@@ -1174,7 +1202,7 @@ class Run:
             try:
                 r = subprocess.run(build[n], shell=True, cwd=box, capture_output=True, text=True,
                                    timeout=self.cfg["test_timeout"])
-                outs[n] = (r.stdout + r.stderr).splitlines()
+                outs[n] = self.probe_lines(r)
             except subprocess.TimeoutExpired:
                 outs[n] = ["timeout"]
         sel = {n: ([(0, f"{marker} <timeout after {self.cfg['test_timeout']}s>")]
@@ -1232,11 +1260,15 @@ class Run:
         if wrong in (kept, "both"):
             key = f"probe:{i + 1}"
             mine, other = (x, y) if kept == "a" else (y, x)
-            self.extra_meta[key] = {"file": probe, "source": (box / probe).read_text(), "line": i, "bad": mine,
+            expected = f"Expected line {i + 1}: {other!r}.\n" if wrong != "both" else ""
+            probe_src = (box / probe).read_text(errors="replace")
+            self.extra_meta[key] = {"file": probe, "source": probe_src, "line": i, "bad": mine,
                                     "good": None if wrong == "both" else other}
             self.extra_bugs.append((key, f"A distinguishing scenario shows a bug in the current solution.\n"
                                          f"Probe output line {i + 1}: current solution prints {mine!r}.\n"
-                                         f"Arbiters (judged against the specification):\n{verdict[:1200]}"))
+                                         f"{expected}"
+                                         f"Arbiters (judged against the specification):\n{verdict[:1200]}\n"
+                                         f"Probe source ({probe}):\n{probe_src[:3000]}"))
 
     def distinguish_model(self):
         """Cross-check the kept solution against the modeler's independent model on normal, in-capacity
@@ -1260,11 +1292,15 @@ class Run:
         verdict = next((rep for v, rep in pairs if v in ("B", "NEITHER")), pairs[0][1] or "")
         if verdicts in (["B", "B"], ["NEITHER", "NEITHER"]):
             key = f"probe:model_{i + 1}"
-            self.extra_meta[key] = {"file": probe, "source": (box / probe).read_text(), "line": i, "bad": x,
+            probe_src = (box / probe).read_text(errors="replace")
+            expected = f"Expected line {i + 1}: {y!r}.\n" if verdicts[0] != "NEITHER" else ""
+            self.extra_meta[key] = {"file": probe, "source": probe_src, "line": i, "bad": x,
                                     "good": None if verdicts[0] == "NEITHER" else y}
             self.extra_bugs.append((key, f"A functional comparison against the independent model shows a bug in the "
                                          f"current solution.\nProbe output line {i + 1}: current solution prints "
-                                         f"{x!r}.\nArbiters (judged against the specification):\n{verdict[:1200]}"))
+                                         f"{x!r}.\n{expected}"
+                                         f"Arbiters (judged against the specification):\n{verdict[:1200]}\n"
+                                         f"Probe source ({probe}):\n{probe_src[:3000]}"))
 
     def settle(self, key, text, model_dir, other_dir):
         """Is a test check right? The tester's model passes it, another implementation fails it. Instead of
@@ -1339,8 +1375,9 @@ class Run:
             # one rule can fail thousands of checks, so a fix of it could hide a regression elsewhere:
             # a rule that passed before must still pass
             self.log(f"regression: {sorted(new_rules)[:5]} failed after the change but not before")
-        if not new_rules and (after < before or (no_test and changed and after <= before
-                                                  and self.extra_resolved(key))):
+        resolved_all = bool(before_rules) and not fails
+        if not new_rules and (after < before or resolved_all or (no_test and changed and after <= before
+                                                                  and self.extra_resolved(key))):
             self.stage()
             git(self.work, "commit", "-qm", f"mihenk: fix {key} ({a_pass}/{total2}, {after} failing)")
             self.log(f"accepted: failing checks {before} -> {after} ({a_pass}/{total2} pass)")
@@ -1399,7 +1436,7 @@ class Run:
             try:
                 r = subprocess.run(self.test_cmd(meta["file"]), shell=True, cwd=box, capture_output=True, text=True,
                                    timeout=self.cfg["test_timeout"])
-                lines = (r.stdout + r.stderr).splitlines()
+                lines = self.probe_lines(r)
             except subprocess.TimeoutExpired:
                 lines = []
             line = lines[meta["line"]] if meta["line"] < len(lines) else "<end>"
@@ -1544,6 +1581,7 @@ class Run:
             self.parallel(jobs)
             self.phase_solvers(names=names)
         else:
+            names = self.prepare_solvers() if solvers else None
             if tester and self.use_reference_model():
                 self.prepare_modeler()
                 self.phase_tester()
@@ -1551,7 +1589,10 @@ class Run:
             elif tester:
                 self.phase_tester()
             if solvers:
-                self.phase_solvers()
+                lvl_s = self.assess("solver", self.solver_message("a"), "solver")
+                for n in names:
+                    self.run_solver(n, self.solver_message(n), lvl_s)
+                self.phase_solvers(names=names)
         self.loop()
         p, t, fails = self.score(self.work)
         self.external_score(self.work, "final")

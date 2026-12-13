@@ -883,5 +883,128 @@ class GeneralizationTests(unittest.TestCase):
             self.assertIn("sol.sh", seen[0])
 
 
+class LogicAuditTests(unittest.TestCase):
+    def test_distinguish_bug_gives_worker_the_probe_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            for n, body in (("a", "echo bad"), ("b", "echo good")):
+                d = r.dir / f"sol_{n}"
+                shutil.copytree(r.work, d)
+                (d / "sol.sh").write_text(body + "\n")
+
+            def call(role, workdir, message, title, level=None, slot=0):
+                if role == "distinguisher":
+                    (Path(workdir) / "probe_mihenk.sh").write_text("echo PROBE_SCENARIO\nsh sol.sh\n")
+                    return ""
+                return "B"
+            r.call = call
+            r.distinguish("a")
+            self.assertEqual(len(r.extra_bugs), 1)
+            bug_text = r.extra_bugs[0][1]
+            self.assertIn("PROBE_SCENARIO", bug_text)
+            self.assertIn("Expected line 2: 'good'", bug_text)
+
+    def test_probe_ignores_compiler_stderr_noise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.cfg["test_template"] = 'echo "Compiling $(pwd)" >&2; sh {file} sol.sh'
+            for n in ("a", "b"):
+                d = r.dir / f"sol_{n}"
+                shutil.copytree(r.work, d)
+                (d / "sol.sh").write_text("echo same\n")
+            r.call = Fake(r, {"distinguisher": lambda w, m: (w / "probe_mihenk.sh").write_text("sh sol.sh\n")})
+            self.assertIsNone(r.probe_diff("stderr_test", r.dir / "sol_a", r.dir / "sol_b"))
+            r.extra_meta["probe:1"] = {"file": "probe_mihenk.sh", "source": "sh sol.sh\n", "line": 0,
+                                       "bad": "wrong", "good": "right"}
+            (r.work / "sol.sh").write_text("echo right\n")
+            self.assertTrue(r.extra_resolved("probe:1"))
+
+    def test_capped_disputed_failures_do_not_revert_fix_of_last_real_bug(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "basic.sh").write_text("sh sol.sh\n")
+            (r.work / "sol.sh").write_text("echo 'FAILED: R9 d1'; echo 'FAILED: R9 d2'; echo 'FAILED: R1 bug'; echo 'PASSED 0/100'\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "base")
+            r.disputed.add("basic:R9")
+
+            def fix_r1(w, msg):
+                (w / "sol.sh").write_text("echo 'FAILED: R9 d1'; echo 'FAILED: R9 d2'; echo 'PASSED 0/120'\n")
+            r.call = Fake(r, {"worker": fix_r1})
+            r.assess = lambda *a, **k: 1
+            r.fix("basic:R1", "bug", "- sh basic.sh")
+            self.assertIn("PASSED 0/120", (r.work / "sol.sh").read_text())
+
+    def test_validate_keeps_fixed_tester_check_when_current_workspace_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "sol.sh").write_text("echo ok\n")
+            (r.work / "test_mihenk.sh").write_text("echo 'FAILED: R1 wrong'\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "tester")
+            for n in ("a", "b"):
+                d = r.dir / f"sol_{n}"
+                shutil.copytree(r.work, d)
+                (d / "sol.sh").write_text("echo old_bug\n")
+
+            def call(role, workdir, message, title, level=None, slot=0):
+                if role == "referee":
+                    return "TEST_WRONG"
+                if role == "tester":
+                    (Path(workdir) / "test_mihenk.sh").write_text(
+                        "if grep -q ok sol.sh; then echo 'PASSED 1/1'; else echo 'FAILED: R1 x'; exit 1; fi\n")
+                return ""
+            r.call = call
+            self.assertFalse(r.validate("tester:R1", "FAILED: R1 wrong"))
+            self.assertNotIn("tester:R1", r.disputed)
+
+    def test_model_check_and_sequential_mode_keep_workspace_and_solvers_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, model_template="cp {model} sol.sh && sh {file} sol.sh")
+            (r.work / "sol.sh").write_text("# REAL SOLUTION\n")
+            (r.work / "model_mihenk.sh").write_text("# MODEL CODE\n")
+            (r.work / "test_mihenk.sh").write_text("grep -q MODEL sol.sh && echo 'PASSED 1/1'\n")
+            ok, _ = r.model_check()
+            self.assertTrue(ok)
+            self.assertEqual((r.work / "sol.sh").read_text(), "# REAL SOLUTION\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, parallel=1, reference_model=False)
+            r.homes = [r.dir / "home"]
+            r.plan["solvers"] = 1
+            seen = []
+
+            def call(role, workdir, message, title, level=None, slot=0):
+                w = Path(workdir)
+                if role == "tester":
+                    (w / "test_mihenk.sh").write_text("echo 'PASSED 1/1'\n")
+                if role == "solver":
+                    seen.append((w / "test_mihenk.sh").exists())
+                    (w / "sol.sh").write_text("echo ok\n")
+                return ""
+            r.setup = lambda: None
+            r.phase_plan = lambda: None
+            r.assess = lambda *a, **k: 1
+            r.evaluate_solvers = lambda *a, **k: None
+            r.loop = lambda: None
+            r.final_report = lambda *a, **k: None
+            r.call = call
+            r.main()
+            self.assertEqual(seen, [False])
+
+    def test_ensure_model_scopes_lookup_to_target_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            cfg_text = json.dumps({
+                "providers": {
+                    "masaustu": {"models": {"qwen4": {"limit": {"context": 262144}}}},
+                    "colab": {"models": {"other": {"limit": {"context": 131072}}}},
+                }
+            }, indent=2)
+            out = r.ensure_model(cfg_text, "colab/qwen4", 262144)
+            parsed = json.loads(out)
+            self.assertIn("qwen4", parsed["providers"]["colab"]["models"])
+
+
 if __name__ == "__main__":
     unittest.main()
