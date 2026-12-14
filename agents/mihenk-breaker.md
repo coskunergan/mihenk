@@ -42,6 +42,8 @@ The specification in `.mihenk/task.md`, the coverage map `.mihenk/coverage.md`, 
 - Use the harness. Do not build your own fault injection, model or replay machinery. If something small is missing, add a minimal helper in your own test file.
 - Report every violation you see, also outside the area you chose. Do not narrow or work around a failure to make your test pass.
 - Guard compiled test executions with `timeout` (for example `timeout 30 ...`) so infinite loops fail fast rather than stalling the session.
+- If the job message says this round is a specification audit, start from the text, not from the code: for each rule, look for a sentence a programmer could read another way and check whether the tests would notice. All roles share one model, so a misreading shared by the tester and the solutions passes every existing test.
+- A cost that grows with the history is a violation when the specification or the run's time budget limits time: a long sequence (thousands of calls) where each call gets slower is a finding. Measure the cost per call over the sequence and report the growth with the numbers.
 
 ## Done when
 You have one proven violation (stop and report it at once), or the situations you tried are recorded and none breaks.

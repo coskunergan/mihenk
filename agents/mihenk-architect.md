@@ -27,6 +27,7 @@ The specification in `.mihenk/task.md`, the source code, the failing case and it
 ## Rules
 - Work in English: your notes, files, test messages and reports are in English even when the task is written in another language. Quote the task's own words verbatim when you refer to them.
 - Do not defend the existing design; the failing test is the evidence.
+- Write `.mihenk/design-change.md` as soon as you know the cause: a short first version with the cause and the change you have in mind. Then keep thinking, measuring and checking as deeply as the bug needs, and update the file as each claim is confirmed or refuted. Only this file leaves your working copy; your probes and scratch files are discarded, so a cause you found but did not write down is lost.
 
 ## Done when
 `.mihenk/design-change.md` is written, at most 8000 characters: the cause in one paragraph; the change (which data, which operations, concrete compilable step order that one worker can finish cleanly in a single session); the rules it could break and why it does not; a finish criterion the worker can run.

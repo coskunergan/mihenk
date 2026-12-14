@@ -11,8 +11,10 @@ Kullanacağınız GPU'ya göre defteri doğrudan Colab'da açın:
 1. **Runtime → Change runtime type** bölümünden ilgili GPU'yu (**L4** veya **G4**) seçip bağlanın.
 2. Defterdeki **tek kod hücresini** çalıştırın. Hücre sırayla:
    - Eksikse `Basalt-RTX40 v0.3.10`, Python bağımlılıkları, `cloudflared` ve `Qwen4-35B-A3B-NVFP4.basalt` (33 GB) dosyasını indirir,
-   - `basalt_config.json` (`kv=int8`, `max-context=262144`, `max-running=3`) ile sunucuyu `--allowed-host .trycloudflare.com` açarak başlatır,
-   - Cloudflare tünelini kurar, canlı `"OK"` doğrulamasını kendisi yapar ve ekrana kopyalanacak tünel adresini + tek satırlık yerel komutu basar.
+   - `basalt_config.json` (`kv=int8`, `max-context=262144`, `max-running=SLOTS`, varsayılan 3) ile sunucuyu `--allowed-host .trycloudflare.com` açarak başlatır,
+   - Cloudflare tünelini kurar, canlı `"OK"` doğrulamasını kendisi yapar ve ekrana kopyalanacak tünel adresini + tek satırlık yerel komutu basar. Adres ayrıca `/content/tunnel_url.txt` dosyasına yazılır; çıktıda göremezseniz Colab Terminal'inde `cat /content/tunnel_url.txt` yeterlidir.
+   - Hücre bir Python hücresidir: kabuk betiğini `/content/mihenk_server.sh` olarak yazar ve çıktısını geldiği anda gösterir (önceki `%%bash` hücresi bitmeyen döngü yüzünden çıktı göstermiyordu).
+   - Hücrenin başındaki `SLOTS = 3` paralel istek sayısıdır. Bellek yetmezse `2` yapın ve `mihenk.json` içinde `"parallel"` değerini aynı sayıya ayarlayın (Mihenk, sunucu daha az slot bildirirse kendiliğinden ona iner).
 3. Hücreyi **durdurmayın**; tünel kopsa bile 35 sn sonra otomatik yeni tünel açar. Aynı L4 oturumunda hücreyi tekrar çalıştırırsanız 33 GB modeli yeniden indirmez.
 
 ## 2. Yerel Makine Tarafı

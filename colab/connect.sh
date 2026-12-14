@@ -44,7 +44,7 @@ colab = providers.setdefault("colab", {
     "models": {
         "qwen4": {
             "name": "Colab L4 · Basalt-RTX40 · Qwen4 35B · 3x256K · NVFP4",
-            "limit": {"context": 262144, "output": 65536},
+            "limit": {"context": 262144, "output": 32768},
         }
     },
 })
@@ -57,3 +57,4 @@ PY
 echo ""
 echo "Hazir. Herhangi bir projeyi Colab L4 ile calistirmak icin mihenk.json icinde:"
 echo '  "model": "colab/qwen4", "model_parallel": "colab/qwen4", "parallel": 3, "context": 262144, "context_parallel": 262144'
+echo '  ("parallel": Colab hucresindeki SLOTS ile ayni olmali: 3 ya da 2)'

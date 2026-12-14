@@ -46,8 +46,10 @@ class Fake:
     def __init__(self, run, actions):
         self.run, self.actions, self.calls = run, actions, []
 
-    def __call__(self, role, workdir, message, title, level=None, slot=0):
+    def __call__(self, role, workdir, message, title, level=None, slot=0, deliverable=None):
         self.calls.append(role)
+        self.seen = getattr(self, "seen", [])
+        self.seen.append({"role": role, "workdir": Path(workdir), "message": message, "deliverable": deliverable})
         act = self.actions.get(role)
         if act:
             act(Path(workdir), message)
@@ -1330,6 +1332,495 @@ class ResilienceAndLevelTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+
+
+def failing_base(r, script="echo 'FAILED: R1 a'; echo 'PASSED 0/1'\n"):
+    """A workspace whose basic test runs sol.sh, committed, with one failing rule."""
+    (r.work / "basic.sh").write_text("sh sol.sh\n")
+    (r.work / "sol.sh").write_text(script)
+    mihenk.git(r.work, "add", "-A")
+    mihenk.git(r.work, "commit", "-qm", "base")
+
+
+class Version4Tests(unittest.TestCase):
+    """Plan items of version 4.0 (mihenk_iyilestirme_plani.md)."""
+
+    # 1.1 architect isolation
+    def test_architect_works_in_a_copy_and_only_its_design_comes_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            failing_base(r)
+            before_sol = (r.work / "sol.sh").read_text()
+
+            def architect(w, msg):
+                (w / "probe_arch.sh").write_text("debug\n")        # scratch file through the shell
+                (w / "sol.sh").write_text("echo 'PASSED 1/1'\n")   # a change through cp/python
+                (w / ".mihenk" / "design-change.md").write_text("CAUSE: X. CHANGE: Y.\n")
+            fake = Fake(r, {"architect": architect})
+            r.call = fake
+            r.assess = lambda *a, **k: 1
+            r.attempts["basic:R1"] = 2
+            r.fix("basic:R1", "bug", "- sh basic.sh")
+            arch = [s for s in fake.seen if s["role"] == "architect"][0]
+            self.assertNotEqual(arch["workdir"], r.work)
+            self.assertEqual(arch["deliverable"], arch["workdir"] / ".mihenk" / "design-change.md")
+            self.assertFalse(arch["workdir"].exists(), "the architect's copy is removed")
+            self.assertFalse((r.work / "probe_arch.sh").exists())
+            self.assertEqual((r.work / "sol.sh").read_text(), before_sol)
+            self.assertIn("CAUSE: X", (r.work / ".mihenk" / "design-change.md").read_text())
+            worker = [s for s in fake.seen if s["role"] == "worker"][0]
+            self.assertIn("Apply the design change", worker["message"])
+
+    def test_stopped_architect_leaves_a_draft_for_the_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            failing_base(r)
+            fake = Fake(r, {"architect_out": "x" * 9000 + "ROOT CAUSE FOUND: compaction drops the tail\n"
+                                              "[mihenk: architect stopped after 60 minutes]"})
+            r.call = fake
+            r.assess = lambda *a, **k: 1
+            r.attempts["basic:R1"] = 2
+            r.fix("basic:R1", "bug", "- sh basic.sh")
+            design = (r.work / ".mihenk" / "design-change.md").read_text()
+            self.assertTrue(design.startswith(mihenk.DRAFT_MARK))
+            self.assertIn("ROOT CAUSE FOUND", design)
+            self.assertLess(len(design), 8600)
+            worker = [s for s in fake.seen if s["role"] == "worker"][0]
+            self.assertIn("draft", worker["message"])
+            self.assertIn("as soon as you know the cause",
+                          (Path(mihenk.__file__).parent / "agents" / "mihenk-architect.md").read_text())
+
+    # 1.6 budget-based time limit and extensions
+    def test_architect_time_limit_follows_its_thinking_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.deadline = float("inf")
+            p = ResilienceAndLevelTests._dummy_proxy(None)
+            p.usage["completion"], p.usage["gen_seconds"] = 10000, 100.0     # 100 tok/s
+            r.proxies = [p]
+            self.assertAlmostEqual(r.role_timeout("architect", 0)[0], 30.0)
+            # level 4: 6 x 32000 tokens at 100 tok/s = 32 min, x1.5 = 48 min
+            self.assertAlmostEqual(r.role_timeout("architect", 0, 4)[0], 48.0)
+            self.assertAlmostEqual(r.role_timeout("architect", 0, 1)[0], 30.0)   # budget below the fixed limit
+            self.assertAlmostEqual(r.role_timeout("solver", 0, 4)[0], 45.0)      # not a budget role
+            r.cfg["budget_timeout_roles"] = []
+            self.assertAlmostEqual(r.role_timeout("architect", 0, 4)[0], 30.0)
+            r.deadline = mihenk.time.time() + 20 * 60
+            self.assertLessEqual(r.role_timeout("architect", 0, 4)[0], 20.1)
+
+    def test_active_architect_without_its_file_is_extended_up_to_the_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, architect_max_minutes=0.05, retry_delay=0.0)
+            r.deadline = float("inf")
+            r.role_timeout = lambda role, slot=0, level=None: (0.02, None)    # 1.2 s
+            old_step = mihenk.EXTEND_STEP_MIN
+            mihenk.EXTEND_STEP_MIN = 0.015                                     # 0.9 s
+            script = "i=0; while [ $i -lt 100 ]; do echo tick; sleep 0.1; i=$((i+1)); done\n"
+            deliverable = r.work / ".mihenk" / "design-change.md"
+            try:
+                def act():
+                    t = mihenk.time.time()
+                    out = r.call("architect", r.work, "m", "arch", level=3, deliverable=deliverable)
+                    self.assertIn("stopped after", out)
+                    long_run = mihenk.time.time() - t
+                    deliverable.write_text("written\n")
+                    t = mihenk.time.time()
+                    r.call("architect", r.work, "m", "arch2", level=3, deliverable=deliverable)
+                    short_run = mihenk.time.time() - t
+                    return long_run, short_run
+                long_run, short_run = ResilienceAndLevelTests._with_fake_opencode(None, tmp, script, act)
+            finally:
+                mihenk.EXTEND_STEP_MIN = old_step
+            log = (r.dir / "log.txt").read_text()
+            self.assertEqual(log.count("architect extended"), 2, log)   # 1.2 + 0.9 + 0.9 = 3.0 s = 0.05 min cap
+            self.assertGreater(long_run, 2.5)
+            self.assertLess(long_run, 6.0)
+            self.assertLess(short_run, 2.5)
+
+    # 1.2 workspace cleanup
+    def test_clean_untracked_removes_scratch_files_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            for f in ("probe1.sh", "dbg/x.txt", ".mihenk/notes.md", "breaker_3.sh", "test_mihenk.sh",
+                      "harness_mihenk.sh", "model_mihenk.sh", "model2_mihenk.sh"):
+                (r.work / f).parent.mkdir(parents=True, exist_ok=True)
+                (r.work / f).write_text("x\n")
+            removed = r.clean_untracked()
+            self.assertEqual(sorted(removed), ["dbg/x.txt", "probe1.sh"])
+            for f in (".mihenk/notes.md", "breaker_3.sh", "test_mihenk.sh", "harness_mihenk.sh", "sol.sh"):
+                self.assertTrue((r.work / f).exists(), f)
+
+    def test_fix_removes_what_the_worker_left(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            failing_base(r)
+            (r.work / "old_probe.sh").write_text("left by an earlier role\n")
+
+            def worker(w, msg):
+                self.assertFalse((w / "old_probe.sh").exists(), "cleaned before the worker starts")
+                (w / "kv_fixdbg.sh").write_text("debug copy\n")
+                (w / "sol.sh").write_text("echo 'PASSED 1/1'\n")
+            r.call = Fake(r, {"worker": worker})
+            r.assess = lambda *a, **k: 1
+            r.fix("basic:R1", "bug", "- sh basic.sh")
+            self.assertFalse((r.work / "kv_fixdbg.sh").exists())
+            self.assertIn("PASSED 1/1", (r.work / "sol.sh").read_text())
+
+    # 1.4 orphaned test processes
+    def test_timed_out_command_kills_its_whole_process_group(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = Path(tmp) / "pid"
+            with self.assertRaises(mihenk.subprocess.TimeoutExpired):
+                mihenk.run_cmd(f"sleep 30 & echo $! > {pidfile}; wait", cwd=tmp, timeout=1)
+            pid = int(pidfile.read_text())
+
+            def alive():
+                try:
+                    st = Path(f"/proc/{pid}/stat").read_text()
+                except OSError:
+                    return False
+                return st.rsplit(")", 1)[1].split()[0] != "Z"
+            for _ in range(40):
+                if not alive():
+                    break
+                mihenk.time.sleep(0.05)
+            self.assertFalse(alive(), "the background test binary must not outlive its timeout")
+            p = mihenk.run_cmd("echo out; echo err >&2; exit 3", cwd=tmp, timeout=5)
+            self.assertEqual((p.returncode, p.stdout.strip(), p.stderr.strip()), (3, "out", "err"))
+            self.assertFalse(any("subprocess.run(" in line and "shell=True" in line
+                                 for line in Path(mihenk.__file__).read_text().splitlines()))
+
+    def test_external_score_logs_time_and_repeats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, score_repeat=2)
+            r.score_cmd = "echo 'hidden 30/38'"
+            r.external_score(r.work, "after fix")
+            line = [x for x in (r.dir / "log.txt").read_text().splitlines() if "external score" in x][-1]
+            self.assertEqual(line.count("hidden 30/38 ("), 2, line)
+            self.assertIn(" s) | hidden", line)
+
+    # 2.3 time budget
+    def test_perf_budget_turns_a_slow_test_into_a_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, perf_budget={"basic": 0.3})
+            (r.work / "basic.sh").write_text("sleep 0.6; echo 'PASSED 1/1'\n")
+            p, t_, fails = r.score(r.work)
+            self.assertIn("perf:basic", [k for k, _ in fails])
+            self.assertIn("time budget is 0.3 s", dict(fails)["perf:basic"])
+            r.cfg["perf_budget"] = 5
+            p, t_, fails = r.score(r.work)
+            self.assertEqual(fails, [])
+            r.cfg["perf_budget"] = {"breaker_*": 0.1}
+            self.assertIsNone(r.perf_budget("basic"))
+            self.assertEqual(r.perf_budget("breaker_2"), 0.1)
+
+    # 1.7 checkpoint and resume
+    def test_checkpoint_is_atomic_and_resume_restores_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.cache_root = r.dir / "cache"
+            failing_base(r)
+            r.attempts = {"basic:R1": 3}
+            r.stuck = {"basic:R9"}
+            r.level = {"basic:R1": 3}
+            r.extra_bugs = [("probe:1", "text")]
+            r.breaker_round, r.clean_rounds = 3, 1
+            r.breaker_bugs, r.breaker_stuck_streak = {"breaker_2:R4"}, 1
+            r.worker_calls = 7
+            r.t0 = mihenk.time.time() - 600
+            r.save_state("loop")
+            st = json.loads((r.dir / "state.json").read_text())
+            self.assertFalse((r.dir / "state.json.tmp").exists())
+            self.assertEqual(st["state_version"], mihenk.STATE_VERSION)
+            self.assertEqual(st["mihenk_version"], mihenk.MIHENK_VERSION)
+            self.assertEqual(st["phase"], "loop")
+            for k in ("attempts", "stuck", "disputed", "validated", "level", "extra_bugs", "extra_meta",
+                      "active_bug", "vote_log", "goal_checked", "worker_calls", "plan", "known_totals",
+                      "clean_rounds", "breaker_round", "net_errors", "head", "elapsed_minutes", "args", "driver"):
+                self.assertIn(k, st)
+            head = st["head"]
+            # the run stops in the middle of a worker: a changed source, a scratch file and a stray commit
+            (r.work / "sol.sh").write_text("half-done edit\n")
+            (r.work / "probe9.sh").write_text("scratch\n")
+            (r.work / "basic.sh").write_text("sh sol.sh # later\n")
+            mihenk.git(r.work, "commit", "-qam", "after checkpoint")
+            st["driver"] = "older"
+            (r.dir / "state.json").write_text(json.dumps(st))
+
+            r2 = mihenk.Run.from_state(r.dir)
+            r2.cache_root = r2.dir / "cache"
+            r2.phase_ambiguity = lambda: None      # never a real role in a unit test
+            calls = []
+            r2.setup = lambda resume=False: calls.append(("setup", resume))
+            r2.loop = lambda: calls.append(("loop", r2.breaker_round, r2.worker_calls))
+            r2.finish = lambda: calls.append(("finish",))
+            r2.resume()
+            self.assertEqual(calls, [("setup", True), ("loop", 3, 7), ("finish",)])
+            self.assertEqual(mihenk.git(r2.work, "rev-parse", "HEAD").strip(), head)
+            self.assertNotIn("half-done", (r2.work / "sol.sh").read_text())
+            self.assertFalse((r2.work / "probe9.sh").exists())
+            self.assertEqual(r2.attempts, {"basic:R1": 3})
+            self.assertEqual(r2.stuck, {"basic:R9"})
+            self.assertEqual(r2.extra_bugs, [("probe:1", "text")])
+            self.assertEqual((r2.clean_rounds, r2.breaker_stuck_streak), (1, 1))
+            self.assertEqual(r2.breaker_bugs, {"breaker_2:R4"})
+            self.assertAlmostEqual(mihenk.time.time() - r2.t0, 600, delta=30)
+            self.assertIn("driver or role files changed", r2.resume_notes[-1])
+            self.assertIn("resumed at minute 10", (r2.dir / "log.txt").read_text())
+            with self.assertRaises(SystemExit):
+                mihenk.Run.from_state(Path(tmp) / "nowhere")
+
+    def test_loop_checkpoints_every_round(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.deadline = float("inf")
+            r.worker_calls = r.max_worker_calls
+            r.loop()
+            st = json.loads((r.dir / "state.json").read_text())
+            self.assertEqual((st["phase"], st["worker_calls"]), ("loop", r.max_worker_calls))
+
+    def test_resume_note_reaches_the_final_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.resume_notes = ["resumed at minute 90 from phase loop"]
+            fake = Fake(r, {})
+            r.call = fake
+            r.final_report(1, 1, [])
+            self.assertIn("resumed at minute 90", fake.seen[-1]["message"])
+
+    # 2.2 reader
+    def test_reader_lists_ambiguities_and_roles_get_a_check_per_item(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.cache_root = r.dir / "cache"
+            self.assertTrue(r.plan.get("ambiguity"))
+            self.assertEqual(r.ambiguity_note("tester"), "")
+
+            def reader(w, msg):
+                (w / ".mihenk" / "ambiguities.md").write_text("### A1. limit\nSentence: \"at most 8\"\n")
+                (w / "sol.sh").write_text("reader must not change this\n")
+                (w / "note.txt").write_text("scratch\n")
+            r.call = Fake(r, {"reader": reader})
+            r.phase_ambiguity()
+            self.assertEqual((r.work / "sol.sh").read_text(), "# stub\n")
+            self.assertFalse((r.work / "note.txt").exists())
+            self.assertIn(".mihenk/ambiguities.md", mihenk.git(r.work, "ls-files"))
+            self.assertIn("distinguishing check", r.ambiguity_note("tester"))
+            self.assertIn("supports", r.solver_message("a"))
+            self.assertIn("ambiguities.md", r.ambiguity_note("modeler"))
+            self.assertIn("reader listed 1", (r.dir / "log.txt").read_text())
+            self.assertIn("reader", mihenk.ROLE_TIMEOUT)
+            self.assertIn("reader", mihenk.ROLE_START)
+            self.assertIn("reader", mihenk.ROLE_MIN)
+            agents = Path(mihenk.__file__).parent / "agents"
+            self.assertIn(".mihenk/ambiguities.md", (agents / "mihenk-reader.md").read_text())
+            self.assertIn(".mihenk/ambiguities.md", (agents / "mihenk-modeler.md").read_text())
+
+    # 2.4 breaker cut-off
+    def test_breaker_rounds_stop_after_two_unfixable_breaker_bugs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            failing_base(r)
+            r.call = Fake(r, {})
+            r.t0 = mihenk.time.time()
+            r.breaker_bugs = {"breaker_1:R1", "breaker_2:R2"}
+            self.assertFalse(r.breakers_exhausted())
+            for key in ("breaker_1:R1", "breaker_2:R2"):
+                r.attempts[key] = 4
+                r.fix(key, "bug", "- sh basic.sh")
+            self.assertEqual(r.breaker_stuck_streak, 2)
+            self.assertTrue(r.breakers_exhausted())
+            r.breaker_stuck_streak = 0
+            r.cfg["breaker_max_minutes"] = 5
+            r.breaker_started = -10.0
+            self.assertTrue(r.breakers_exhausted())
+            self.assertIn("breaker_max_minutes", (r.dir / "log.txt").read_text())
+
+    # 2.6, 2.1, version
+    def test_output_reserve_single_model_warning_and_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, model="srv/m#low", model_parallel="srv/m#par")
+            parsed = json.loads(r.ensure_model('{"providers": {"p": {"models": {"a": {}}}}}', "p/qwen4"))
+            self.assertEqual(parsed["providers"]["p"]["models"]["qwen4"]["limit"]["output"], 32768)
+            r.warn_single_model()
+            self.assertIn("every role runs on one model", (r.dir / "log.txt").read_text())
+            r.cfg["role_models"] = {"modeler": "other/n"}
+            (r.dir / "log.txt").write_text("")
+            r.warn_single_model()
+            self.assertNotIn("one model", (r.dir / "log.txt").read_text())
+            self.assertEqual(mihenk.MIHENK_VERSION, "4.1")
+            root = Path(mihenk.__file__).parent
+            self.assertIn("Version 4.1", (root / "README.md").read_text())
+            self.assertNotIn("65536", (root / "colab" / "connect.sh").read_text())
+            self.assertIn("Save the first version", (root / "agents" / "mihenk-modeler.md").read_text())
+
+
+class Version41Tests(unittest.TestCase):
+    """Gaps found in run 20261214 (mihenk 4.1)."""
+
+    def test_unreachable_model_server_stops_the_run_resumably_and_a_live_one_passes(self):
+        import http.server
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, upstream_wait_minutes=0.01, upstream_poll_seconds=0.1)
+            r.deadline = float("inf")
+            r.upstream_url = "http://127.0.0.1:9/v1"              # nothing listens on the discard port
+            self.assertFalse(r.upstream_ok())
+            with self.assertRaises(SystemExit) as cm:
+                r.wait_upstream("worker")
+            self.assertIn("resume", str(cm.exception.code))
+            self.assertIn("does not answer", (r.dir / "log.txt").read_text())
+
+            class Up(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200 if self.path == "/health" else 404)
+                    self.end_headers()
+                    self.wfile.write(b'{"status": "ok"}')
+
+                def log_message(self, *a):
+                    pass
+            srv = http.server.HTTPServer(("127.0.0.1", 0), Up)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                r.upstream_url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+                self.assertTrue(r.upstream_ok())
+                r.wait_upstream("worker")                            # returns at once
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_signal_stops_running_roles_and_points_to_resume(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            p = mihenk.subprocess.Popen(["sh", "-c", "sleep 30 & sleep 30"], start_new_session=True)
+            r.running[0] = p
+            with self.assertRaises(SystemExit) as cm:
+                r.stop_on_signal(15, None)
+            self.assertIn("resume", str(cm.exception.code))
+            p.wait(timeout=5)
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(p.pid, 0)
+
+    def test_scorer_without_sandbox_is_warned_about(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.score_cmd, r.sandbox = "bash hidden.sh {dir}", False
+            r.warn_unsandboxed_scorer()
+            self.assertIn("without --sandbox", (r.dir / "log.txt").read_text())
+            (r.dir / "log.txt").write_text("")
+            r.sandbox = True
+            r.warn_unsandboxed_scorer()
+            self.assertNotIn("without --sandbox", (r.dir / "log.txt").read_text())
+
+    def test_even_breaker_rounds_audit_the_specification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            fake = Fake(r, {})
+            r.call = fake
+            r.phase_breaker(1)
+            r.phase_breaker(2)
+            r.cfg["breaker_audit"] = False
+            r.phase_breaker(4)
+            msgs = [s["message"] for s in fake.seen if s["role"] == "breaker"]
+            self.assertNotIn("specification audit", msgs[0])
+            self.assertIn("specification audit", msgs[1])
+            self.assertNotIn("specification audit", msgs[2])
+            self.assertIn("specification audit", (Path(mihenk.__file__).parent / "agents" / "mihenk-breaker.md").read_text())
+
+    def test_resume_runs_the_reader_when_its_list_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.cache_root = r.dir / "cache"
+            r.t0 = mihenk.time.time()
+            r.save_state("loop")
+            r2 = mihenk.Run.from_state(r.dir)
+            calls = []
+            r2.setup = lambda resume=False: None
+            r2.phase_ambiguity = lambda: calls.append("reader")
+            r2.loop = lambda: calls.append("loop")
+            r2.finish = lambda: None
+            r2.resume()
+            self.assertEqual(calls, ["reader", "loop"])
+
+
+class SlotTests(unittest.TestCase):
+    """2 slots (a desktop GPU with 2 x 256K) and 3 slots (Colab with 3 x 256K) both work."""
+
+    def _server(self, routes):
+        import http.server
+        import threading
+
+        class Up(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = routes.get(self.path)
+                self.send_response(200 if body is not None else 404)
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode() if body is not None else b"no")
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Up)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    def test_slot_count_follows_config_server_and_auto(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            srv = self._server({"/props": {"total_slots": 2}, "/health": {"status": "ok"}})
+            try:
+                r.upstream_url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+                self.assertEqual(r.server_slots(), 2)
+                r.cfg["parallel"] = 3
+                self.assertEqual(r.slot_count(), 2)                  # the server has only 2
+                self.assertIn("using 2", (r.dir / "log.txt").read_text())
+                r.cfg["parallel"] = 2
+                self.assertEqual(r.slot_count(), 2)
+                r.cfg["parallel"] = "auto"
+                self.assertEqual(r.slot_count(), 2)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+            srv = self._server({"/health": {"status": "ok", "max_running": 3}})
+            try:
+                r.upstream_url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+                self.assertEqual(r.slot_count(), 3)                  # auto
+                r.cfg["parallel"] = 3
+                self.assertEqual(r.slot_count(), 3)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+            r.upstream_url = None                                    # no server info: the config decides
+            r.cfg["parallel"] = "auto"
+            self.assertEqual(r.slot_count(), 2)
+            r.cfg["parallel"] = 3
+            self.assertEqual(r.slot_count(), 3)
+
+    def test_heavy_build_phase_finishes_on_two_and_three_slots(self):
+        import threading
+        import time
+        for slots in (2, 3):
+            with tempfile.TemporaryDirectory() as tmp:
+                r = make_run(tmp)
+                r.homes = [r.dir / f"home{k}" for k in range(slots)]
+                active, peak, done, lock = [], [0], [], threading.Lock()
+
+                def job(slot, name):
+                    with lock:
+                        active.append(slot)
+                        peak[0] = max(peak[0], len(active))
+                        self.assertEqual(len(set(active)), len(active))
+                    time.sleep(0.05)
+                    with lock:
+                        active.remove(slot)
+                        done.append(name)
+                    return name
+                names = ["tester", "modeler", "solver a", "solver b"]
+                out = r.parallel([(job, {"name": n}) for n in names])
+                self.assertEqual(out, names)
+                self.assertEqual(sorted(done), sorted(names))
+                self.assertEqual(peak[0], slots)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 # Mihenk
 
-*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real).
+*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 4.1 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
 
 A harness that tests the code a **local** LLM says is "done". A Python script runs the loop; each role runs as an [OpenCode](https://opencode.ai) agent against an OpenAI-compatible model server (local GPU or Google Colab NVIDIA A100). The first target is embedded C: power-fail-safe storage on NOR flash.
 
@@ -29,7 +29,7 @@ What makes a decision trustworthy here:
 
 | Profile | For | Roles |
 |---|---|---|
-| `heavy` | a new module or large change with easy-to-miss rules (faults, persistence, resource limits) | tester, modeler, two solvers, distinguisher, worker, breaker, architect |
+| `heavy` | a new module or large change with easy-to-miss rules (faults, persistence, resource limits) | reader, tester, modeler, two solvers, distinguisher, worker, breaker, architect |
 | `medium` | a feature or bug fix within the existing design | tester, worker, one breaker round |
 | `light` | a small mechanical change | tester, worker |
 | `review` | explain or analyse code; nothing is changed | two reviewers, merger |
@@ -41,6 +41,7 @@ What makes a decision trustworthy here:
 |---|---|---|
 | Planner | `agents/mihenk-planner.md` | Picks the profile. |
 | Assessor | `agents/mihenk-assessor.md` | Rates how much thinking a job needs (level 0-4). |
+| Reader | `agents/mihenk-reader.md` | Profile `heavy`, before anything else: lists the sentences of the specification that can be read two ways, with a scenario that tells the readings apart and the reading the text supports (`.mihenk/ambiguities.md`). The tester, modeler and solvers get one check per item. |
 | Tester | `agents/mihenk-tester.md` | Writes a test from the specification alone: a reference model, long random sequences, limits and fault injection. Proves the test on its own model before it is used. |
 | Modeler | `agents/mihenk-modeler.md` | Writes a second reference model from the specification alone, without seeing the tester's files. One of the voters on the tester's test. |
 | Referee | `agents/mihenk-referee.md` | Decides whether a failing check follows the specification, in blind copies without the solution. |
@@ -49,7 +50,7 @@ What makes a decision trustworthy here:
 | Arbiter | `agents/mihenk-arbiter.md` | Decides which of two outputs the specification requires, in a blind copy without the solution. |
 | Worker | `agents/mihenk-worker.md` | Fixes one bug until a given command passes, then stops. |
 | Breaker | `agents/mihenk-breaker.md` | Read-only on the source. Writes tests that prove a violation, reports early. |
-| Architect | `agents/mihenk-architect.md` | Called only when a bug resists two fixes. Decides how the design must change. |
+| Architect | `agents/mihenk-architect.md` | Called only when a bug resists two fixes. Decides how the design must change. Works in a copy of the workspace; only its `design-change.md` comes back. Its time limit follows its thinking budget and is extended while it is still working without having written its file; if it is stopped anyway, the end of its output is passed on as a draft. |
 | Goal checker | `agents/mihenk-checker.md` | After the tests pass, checks that the change does what the task asked. |
 | Reporter | `agents/mihenk-reporter.md` | Writes the final report from the run's facts, in the task's language. |
 | Coder | `agents/mihenk-coder.md` | Profile `single` only: the plain single agent, for comparison. |
@@ -66,7 +67,10 @@ Needs OpenCode 2.x, Python 3 (standard library only) and git; `--sandbox` also n
 ```bash
 python3 mihenk.py run benchmark/kvstore --minutes 120 --sandbox            # the planner picks a profile
 python3 mihenk.py run myproject --profile review --question "How does X work?"
+python3 mihenk.py resume ~/mihenk-runs/20261214-171422                      # continue a stopped run
 ```
+
+A run writes a checkpoint, `state.json`, once its solutions are chosen, before every round of the fix loop and after the goal check. `Ctrl+C` or `kill` stops the running roles and prints the `resume` command. `resume` continues from the last checkpoint: the workspace goes back to the checkpoint's commit, scratch files are removed, the role files are installed from the current driver (so a fix to the driver or a role file applies to the rest of the run), and the role that was running when the run stopped starts again. The original time limit counts from the run's start; `--minutes` gives a new limit counted from now. A resume, and whether the driver changed since the checkpoint, is written to the log and to the final report.
 
 The project directory holds the task, the interface files and a `mihenk.json`:
 
@@ -83,6 +87,20 @@ The project directory holds the task, the interface files and a `mihenk.json`:
   "context_parallel": 262144
 }
 ```
+
+Optional settings:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `parallel` | 2 | Requests the model server runs at once: `2` (for example a desktop GPU with 2 × 256K), `3` (Colab with 3 × 256K) or `"auto"` (asked from the server: llama.cpp `/props`, or a `slots`/`max_running` field in `/health`; 2 if it does not say). If the server reports fewer slots than asked, the run uses the server's number and logs a warning. With 2 slots the four first jobs (tester, modeler, two solvers) share two slots and the first phase takes longer; nothing else changes. |
+| `upstream_wait_minutes` | 20 | If the model server does not answer when a role is about to start (a Colab tunnel closed or changed its address), the run waits this long, then stops with a `resume` command instead of letting roles fail. |
+| `breaker_audit` | true | Even breaker rounds audit the specification rule by rule instead of attacking the code: all roles share one model, so a shared misreading passes every own test. |
+| `role_models` | none | A model per role, for example `{"modeler": "other/model", "solver": "other/model"}`. With one model for every role the heavy profile's voters share its misreadings of the specification; the run log warns about it. |
+| `perf_budget` | none | Seconds a test may take: one number for every test, or `{"tester": 30, "breaker_*": 20}` by test name. A slower test is a failure `perf:<test>` that a worker fixes like any other. |
+| `score_repeat` | 1 | How many times the external scorer (`--score-cmd`) runs after each accepted change; its time is logged. |
+| `breaker_max_minutes` | none | Time limit for all breaker rounds together. Breaker rounds also stop after two bugs in a row that the breakers found and the workers could not fix. |
+| `budget_timeout_roles` | `["architect"]` | Roles whose time limit is at least 1.5 x their thinking budget at the measured speed. |
+| `architect_max_minutes` | twice its limit | Upper limit of the architect's extensions (10 minutes each, while it is active and has not written `design-change.md`). |
 
 Each run writes to `~/mihenk-runs/<time>/`: `log.txt`, `events.jsonl`, every role's output in `reports/`, the final code in `work/` (a git repository with one commit per accepted fix) and the two solutions in `sol_a/` and `sol_b/`. With `--score-cmd` an external scorer, for example a hidden test, runs outside the sandbox after every accepted change.
 
@@ -156,7 +174,7 @@ Add a `colab` provider pointing to the `https://<tunnel>.trycloudflare.com/v1` a
           "name": "Colab A100 · Qwen4 35B · 3x256K · Q4_K_M",
           "limit": {
             "context": 262144,
-            "output": 65536
+            "output": 32768
           }
         }
       }
@@ -175,7 +193,7 @@ Add a `colab` provider pointing to the `https://<tunnel>.trycloudflare.com/v1` a
 
 ## Tests of the driver
 
-`tests/test_driver.py` checks the driver's decisions with fake roles without a model or compiler: crash scoring, parallel slot isolation and gate abort, tester proof gate, solver ranking, regression rejection, scratch-file exclusion, excluded-rule scoring, blind copies for referees and arbiter, probe verification, and proxy chunked/path forwarding.
+`tests/test_driver.py` checks the driver's decisions with fake roles without a model or compiler: crash scoring, parallel slot isolation and gate abort, tester proof gate, solver ranking, regression rejection, scratch-file exclusion, excluded-rule scoring, blind copies for referees and arbiter, probe verification, proxy chunked/path forwarding, the architect's isolated copy and draft, budget-based time limits and extensions, workspace cleanup, killing a timed-out test's process group, checkpoint and resume, the reader phase, time budgets, the breaker cut-off, waiting for an unreachable model server, stopping on a signal, the specification-audit rounds and 2- and 3-slot operation.
 
 ```bash
 python3 -m unittest discover -s tests -v

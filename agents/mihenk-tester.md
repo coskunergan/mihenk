@@ -43,6 +43,8 @@ The specification in `.mihenk/task.md`, the interface (header) files and the tes
 - Run every test execution under `timeout` during self-proof (and finish the full run in well under 60 seconds; protect every loop with a time or step limit).
 - Every harness helper is safe to call repeatedly: no state may leak from one call or replay into the next.
 - Derive any resource, overhead, balance or amortized-cost bound from the specification's capacities and item sizes, never from a loose arbitrary threshold; include sustained repeated-operation and abort/fault/restart cycles so cumulative state leaks and quadratic slowdowns surface within the 60-second budget.
+- Include a per-call cost check on a long sequence: run the same operation many times (thousands of calls, or as many as the capacities allow) and check that the cost per call (time, or a counter of device operations the harness can see) does not grow with the history. A solution whose every call rescans everything written so far passes short tests and fails a time limit.
+- If the job message names `.mihenk/ambiguities.md`, add one distinguishing check per item: its scenario, with the expected result of the supported reading taken from your model.
 
 ## Done when
 The test builds and passes on your model, the harness is used by the test, and the coverage map is written. The driver checks this; a test that fails on its own model comes back to you.
