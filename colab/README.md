@@ -1,0 +1,46 @@
+# Google Colab L4 Sunucu Kurulumu (Tek Hücre · Basalt-RTX40 + Qwen4-35B-A3B)
+
+Bu klasör, Mihenk'i Google Colab üzerindeki bir **NVIDIA L4 (24 GB)** GPU ile `Basalt-RTX40 v0.3.10` (`kv=int8`, `3 × 256K` bağlam, `spec=8`) üzerinden **tek tıkla** çalıştırmak için gereken dosyaları içerir.
+
+## 1. Colab Tarafı (Tek Hücre — Terminal Gerekmez)
+
+Kullanacağınız GPU'ya göre defteri doğrudan Colab'da açın:
+- **NVIDIA L4 (24 GB · Basalt-RTX40 v0.3.10):** https://colab.research.google.com/github/coskunergan/mihenk/blob/main/colab/qwen4_basalt_l4.ipynb
+- **NVIDIA G4 (RTX PRO 6000 Blackwell 96 GB · Basalt v0.7.3):** https://colab.research.google.com/github/coskunergan/mihenk/blob/main/colab/qwen4_basalt_g4.ipynb
+
+1. **Runtime → Change runtime type** bölümünden ilgili GPU'yu (**L4** veya **G4**) seçip bağlanın.
+2. Defterdeki **tek kod hücresini** çalıştırın. Hücre sırayla:
+   - Eksikse `Basalt-RTX40 v0.3.10`, Python bağımlılıkları, `cloudflared` ve `Qwen4-35B-A3B-NVFP4.basalt` (33 GB) dosyasını indirir,
+   - `basalt_config.json` (`kv=int8`, `max-context=262144`, `max-running=3`) ile sunucuyu `--allowed-host .trycloudflare.com` açarak başlatır,
+   - Cloudflare tünelini kurar, canlı `"OK"` doğrulamasını kendisi yapar ve ekrana kopyalanacak tünel adresini + tek satırlık yerel komutu basar.
+3. Hücreyi **durdurmayın**; tünel kopsa bile 35 sn sonra otomatik yeni tünel açar. Aynı L4 oturumunda hücreyi tekrar çalıştırırsanız 33 GB modeli yeniden indirmez.
+
+## 2. Yerel Makine Tarafı
+
+Hücre çıktısında yazan komutu yerel terminalde çalıştırın:
+
+```bash
+bash colab/connect.sh https://XXXX.trycloudflare.com
+```
+
+Betik `/health` doğrulayıp `~/.config/opencode/opencode.jsonc` içindeki `colab` sağlayıcısını otomatik günceller.
+
+## 3. Projede Kullanım
+
+Herhangi bir projenin `mihenk.json` dosyasında (C, C++, Rust, ESP32 vb.) şu alanları kullanın:
+
+```json
+{
+  "model": "colab/qwen4",
+  "model_parallel": "colab/qwen4",
+  "parallel": 3,
+  "context": 262144,
+  "context_parallel": 262144
+}
+```
+
+Örnek çalıştırma (önbellekten devam eder; sıfırdan başlatmak için `--no-cache` ekleyin):
+
+```bash
+python3 mihenk.py run /proje/yolu --profile heavy --minutes 0 --sandbox
+```

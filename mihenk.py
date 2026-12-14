@@ -62,8 +62,12 @@ ROLE_START = {"tester": 2, "solver": 2, "worker": 2, "breaker": 2, "architect": 
 # A job's total thinking across all its requests is capped at JOB_FACTOR x its per-request budget. After that every
 # request of the job gets FLOOR_BUDGET, so the role stops deliberating and writes, runs and tests instead.
 JOB_FACTOR = 6
+ROLE_JOB_FACTOR = {"tester": 12, "solver": 10, "worker": 8, "breaker": 8, "modeler": 8}
 FLOOR_BUDGET = 1000
+FLOOR_BY_LEVEL = {0: 1000, 1: 1000, 2: 2000, 3: 3000, 4: 4000}
 SATURATION_RATIO = 0.85
+REF_TPS = 100.0         # reference single-slot token speed (tok/s) for ROLE_TIMEOUT calibration
+MAX_TIMEOUT_SCALE = 3.0  # cap dynamic role timeout stretch on slower or multi-slot servers
 ROLE_MIN = {"tester": 2, "solver": 2, "modeler": 2, "worker": 2, "breaker": 2, "distinguisher": 2,
             "architect": 3, "referee": 2, "arbiter": 2, "checker": 2, "coder": 2, "reviewer": 1, "merger": 1}
 ROLE_MAX = {"reviewer": 3, "merger": 3, "reporter": 1, "checker": 3, "architect": 4,
@@ -121,11 +125,13 @@ class BudgetProxy:
         self.budget = None
         self.job_cap = None      # total thinking allowed for the current job
         self.job_used = 0
+        self.floor_budget = FLOOR_BUDGET
         self.context_limit = context_limit
         self.last_prompt_tokens = 0
         self.last_activity = time.time()
         self.loop_detected = False
-        self.usage = {"requests": 0, "reasoning": 0, "completion": 0, "prompt": 0}
+        self.empty_streams = 0
+        self.usage = {"requests": 0, "reasoning": 0, "completion": 0, "prompt": 0, "gen_seconds": 0.0}
         proxy = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -152,7 +158,12 @@ class BudgetProxy:
                 streamed_reasoning = 0
                 pending = b""
                 recent_reasoning = ""
+                recent_content = ""
                 reasoning_chunks = 0
+                content_chunks = 0
+                sse_data_chunks = 0
+                nonempty_deltas = 0
+                t_req = time.time()
                 try:
                     conn.request(self.command, self.path, body=body, headers=headers)
                     r = conn.getresponse()
@@ -167,30 +178,53 @@ class BudgetProxy:
                         chunk = r.read1(65536)
                         if not chunk:
                             break
-                        proxy.last_activity = time.time()
                         tail = (tail + chunk)[-16384:]
                         lines = (pending + chunk).split(b"\n")
                         pending = lines.pop()
                         abort_stream = False
+                        saw_real_token = False
                         for raw in lines:
-                            if b'"reasoning_content"' in raw:
-                                s = raw.strip()
-                                if s.startswith(b"data:"):
-                                    s = s[5:].strip()
-                                try:
-                                    delta = (json.loads(s).get("choices") or [{}])[0].get("delta") or {}
-                                    rc_txt = delta.get("reasoning_content")
-                                    if isinstance(rc_txt, str) and rc_txt:
-                                        streamed_reasoning += 1
-                                        reasoning_chunks += 1
-                                        recent_reasoning = (recent_reasoning + rc_txt)[-4096:]
-                                        if reasoning_chunks % 64 == 0 and has_repeat_loop(recent_reasoning):
-                                            with proxy.lock:
-                                                proxy.loop_detected = True
-                                            abort_stream = True
-                                            break
-                                except ValueError:
-                                    pass
+                            s = raw.strip()
+                            if not s.startswith(b"data:"):
+                                continue
+                            s = s[5:].strip()
+                            if not s or s == b"[DONE]":
+                                continue
+                            sse_data_chunks += 1
+                            try:
+                                delta = (json.loads(s).get("choices") or [{}])[0].get("delta") or {}
+                            except ValueError:
+                                continue
+                            rc_txt = delta.get("reasoning_content")
+                            c_txt = delta.get("content")
+                            tc = delta.get("tool_calls")
+                            if (isinstance(rc_txt, str) and rc_txt) or (isinstance(c_txt, str) and c_txt) or tc:
+                                nonempty_deltas += 1
+                                saw_real_token = True
+                            if isinstance(rc_txt, str) and rc_txt:
+                                streamed_reasoning += 1
+                                reasoning_chunks += 1
+                                recent_reasoning = (recent_reasoning + rc_txt)[-4096:]
+                                if reasoning_chunks % 64 == 0 and has_repeat_loop(recent_reasoning):
+                                    with proxy.lock:
+                                        proxy.loop_detected = True
+                                    abort_stream = True
+                                    break
+                            if isinstance(c_txt, str) and c_txt:
+                                content_chunks += 1
+                                recent_content = (recent_content + c_txt)[-4096:]
+                                if content_chunks % 64 == 0 and has_repeat_loop(recent_content):
+                                    with proxy.lock:
+                                        proxy.loop_detected = True
+                                    abort_stream = True
+                                    break
+                            if sse_data_chunks >= 256 and nonempty_deltas == 0:
+                                with proxy.lock:
+                                    proxy.empty_streams += 1
+                                abort_stream = True
+                                break
+                        if saw_real_token or sse_data_chunks == 0:
+                            proxy.last_activity = time.time()
                         if abort_stream:
                             done_ev = b"data: [DONE]\n\n"
                             try:
@@ -220,7 +254,7 @@ class BudgetProxy:
                         except OSError:
                             pass
                     return
-                proxy.count(tail, streamed_reasoning)
+                proxy.count(tail, streamed_reasoning, elapsed=max(0.0, time.time() - t_req))
 
             def do_GET(self):
                 self.forward()
@@ -246,10 +280,11 @@ class BudgetProxy:
                         j = json.loads(body)
                         with proxy.lock:
                             b = proxy.budget
+                            floor_b = proxy.floor_budget
                             if proxy.job_cap is not None and proxy.job_used >= proxy.job_cap:
-                                b = min(b, FLOOR_BUDGET)
+                                b = min(b, floor_b)
                             if proxy.context_limit and proxy.last_prompt_tokens >= int(SATURATION_RATIO * proxy.context_limit):
-                                b = min(b, FLOOR_BUDGET)
+                                b = min(b, floor_b)
                             if proxy.loop_detected:
                                 b = min(b, FLOOR_BUDGET)
                                 proxy.loop_detected = False
@@ -260,11 +295,18 @@ class BudgetProxy:
                         pass
                 self.forward(body)
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
+            def handle_error(self, request, client_address):
+                exc = sys.exc_info()[1]
+                if isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError)):
+                    return
+                super().handle_error(request, client_address)
+
+        self.server = QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def count(self, tail, streamed_reasoning=0):
+    def count(self, tail, streamed_reasoning=0, elapsed=0.0):
         """Read the usage block from the end of a response (a streamed SSE response or plain JSON)."""
         u = None
         plain_reasoning = 0
@@ -290,13 +332,16 @@ class BudgetProxy:
             r = (u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
             if not r:
                 r = streamed_reasoning or plain_reasoning
+            comp = u.get("completion_tokens", 0)
             with self.lock:
                 self.usage["requests"] += 1
                 if u.get("prompt_tokens"):
                     self.last_prompt_tokens = u["prompt_tokens"]
                 self.usage["prompt"] += u.get("prompt_tokens", 0)
-                self.usage["completion"] += u.get("completion_tokens", 0)
+                self.usage["completion"] += comp
                 self.usage["reasoning"] += r
+                if (comp > 0 or r > 0) and elapsed > 0:
+                    self.usage["gen_seconds"] += elapsed
                 self.job_used += r
 
 
@@ -353,6 +398,9 @@ class Run:
         self.question = getattr(args, "question", None)
         self.tests = []      # list of (name, command)
         self.known_totals = {}  # test name -> number of checks it ran when it last completed
+        self.stage_name = "setup"
+        self.progress = 0
+        self.last_call_failed = False
 
     # ---------- logging ----------
     def log(self, msg, **data):
@@ -363,6 +411,43 @@ class Run:
                 f.write(line + "\n")
             with open(self.dir / "events.jsonl", "a") as f:
                 f.write(json.dumps({"t": round(time.time() - self.t0), "msg": msg, **data}) + "\n")
+
+    def set_stage(self, name, pct, detail=""):
+        """Record the current pipeline stage and overall completion percentage (0..100) in the log."""
+        pct = max(0, min(100, int(pct)))
+        with self.lock:
+            self.stage_name = name
+            self.progress = pct
+        suffix = f" — {detail}" if detail else ""
+        self.log(f"STAGE [{pct:3d}%] {name}{suffix}", stage=name, progress=pct)
+
+    def measured_tps(self, slot=0):
+        """Effective output tokens/sec measured by BudgetProxy for this slot (or across all slots)."""
+        if not self.proxies:
+            return None
+        if 0 <= slot < len(self.proxies):
+            p = self.proxies[slot]
+            with p.lock:
+                comp, sec = p.usage.get("completion", 0), p.usage.get("gen_seconds", 0.0)
+            if comp >= 500 and sec >= 5.0:
+                return comp / sec
+        total_comp = 0
+        total_sec = 0.0
+        for p in self.proxies:
+            with p.lock:
+                total_comp += p.usage.get("completion", 0)
+                total_sec += p.usage.get("gen_seconds", 0.0)
+        if total_comp >= 500 and total_sec >= 5.0:
+            return total_comp / total_sec
+        return None
+
+    def role_timeout(self, role, slot=0):
+        """Role timeout in minutes, dynamically scaled by measured token throughput (slower servers get up to 3x)."""
+        base = float(ROLE_TIMEOUT[role])
+        tps = self.measured_tps(slot)
+        scale = max(1.0, min(MAX_TIMEOUT_SCALE, REF_TPS / tps)) if tps and tps > 0 else 1.0
+        eff = base * scale
+        return min(eff, max(1.0, self.minutes_left())), tps
 
     def minutes_left(self):
         return (self.deadline - time.time()) / 60
@@ -462,6 +547,8 @@ class Run:
         qlock = threading.Lock()
 
         errors = []
+        done_count = [0]
+        total_jobs = len(jobs)
 
         def worker(slot):
             while True:
@@ -471,6 +558,11 @@ class Run:
                     n, (fn, kw) = queue.pop(0)
                 try:
                     results[n] = fn(slot=slot, **kw)
+                    with qlock:
+                        done_count[0] += 1
+                        c = done_count[0]
+                    if self.stage_name == "build-and-test":
+                        self.set_stage("build-and-test", 10 + int(35 * c / total_jobs), f"{c}/{total_jobs} jobs done")
                 except BaseException as e:   # SystemExit included: a gate in a parallel job must stop the run
                     errors.append(e)
                     self.aborting = True     # the other slot stops too instead of running for up to 45 minutes
@@ -553,11 +645,15 @@ class Run:
         level = max(floor, min(level, ROLE_MAX.get(role, len(BUDGET_LEVELS) - 1)))
         proxy = self.proxies[slot] if self.proxies else None
         home = self.homes[slot] if self.homes else self.home
+        job_factor = ROLE_JOB_FACTOR.get(role, JOB_FACTOR)
+        floor_b = FLOOR_BY_LEVEL.get(level, FLOOR_BUDGET)
         before = None
+        before_empty = 0
         if proxy:
             with proxy.lock:
                 proxy.budget = BUDGET_LEVELS[level]
-                proxy.job_cap = JOB_FACTOR * BUDGET_LEVELS[level]
+                proxy.job_cap = job_factor * BUDGET_LEVELS[level]
+                proxy.floor_budget = floor_b
                 proxy.job_used = 0
                 proxy.last_prompt_tokens = 0
                 proxy.last_activity = time.time()
@@ -565,7 +661,8 @@ class Run:
                 proxy.context_limit = int(self.cfg.get("context_parallel" if self.in_parallel else "context",
                                                        self.cfg.get("context", 262144)))
             before = dict(proxy.usage)
-        minutes = min(ROLE_TIMEOUT[role], max(1, self.minutes_left()))
+            before_empty = getattr(proxy, "empty_streams", 0)
+        minutes, live_tps = self.role_timeout(role, slot)
         model = (self.cfg.get("role_models", {}).get(role)
                  or (self.cfg["model_parallel"] if self.in_parallel else self.cfg["model"]))
         cmd = ["opencode", "run", "--standalone", "--auto", "--agent", f"mihenk-{role}",
@@ -588,7 +685,8 @@ class Run:
             if proxy:
                 with proxy.lock:
                     proxy.budget = BUDGET_LEVELS[level]
-                    proxy.job_cap = JOB_FACTOR * BUDGET_LEVELS[level]
+                    proxy.job_cap = job_factor * BUDGET_LEVELS[level]
+                    proxy.floor_budget = FLOOR_BY_LEVEL.get(level, FLOOR_BUDGET)
                     proxy.last_activity = time.time()
                     proxy.loop_detected = False
             t_attempt = time.time()
@@ -615,6 +713,7 @@ class Run:
             try:
                 while p.poll() is None:
                     now = time.time()
+                    minutes, live_tps = self.role_timeout(role, slot)
                     if now - t_attempt >= minutes * 60:
                         timed_out = True
                         kill_proc(p)
@@ -633,7 +732,8 @@ class Run:
                 rt.join(timeout=5)
                 out = ANSI.sub("", "".join(chunks))
                 if timed_out:
-                    out += f"\n[mihenk: {role} stopped after {minutes:.0f} minutes]"
+                    tps_note = f" ({live_tps:.0f} tok/s)" if live_tps else ""
+                    out += f"\n[mihenk: {role} stopped after {minutes:.0f} minutes{tps_note}]"
                 elif stalled:
                     out += f"\n[mihenk: {role} stalled after {stall_limit:.0f}s without activity]"
                 elif p.returncode != 0:
@@ -657,17 +757,25 @@ class Run:
         name = f"{int(time.time() - self.t0):06d}-{role}-s{slot}.txt"
         (self.dir / "reports" / name).write_text(out)
         used = ""
+        req_delta = 0
         if proxy and before is not None:
+            empty_delta = getattr(proxy, "empty_streams", 0) - before_empty
+            if empty_delta > 0:
+                self.log(f"WARNING: upstream emitted {empty_delta} empty SSE stream(s) on slot {slot} "
+                         f"(model server may need restart)")
             d = {k: proxy.usage[k] - before[k] for k in before}
+            req_delta = d["requests"]
             reasons = []
             if proxy.job_used >= proxy.job_cap:
                 reasons.append("job cap reached")
             if proxy.context_limit and proxy.last_prompt_tokens >= int(SATURATION_RATIO * proxy.context_limit):
                 reasons.append("context saturation floor")
             capped = f" ({', '.join(reasons)})" if reasons else ""
+            tps_str = f", {d['completion'] / d['gen_seconds']:.1f} tok/s" if d.get("gen_seconds", 0) > 0 and d["completion"] > 0 else ""
             used = (f", level {level} ({BUDGET_LEVELS[level]} tokens/request, {proxy.job_cap} per job{capped}), "
                     f"{d['requests']} requests, "
-                    f"thinking {d['reasoning']}, output {d['completion']}")
+                    f"thinking {d['reasoning']}, output {d['completion']}{tps_str}")
+        self.last_call_failed = (p.returncode != 0 and not timed_out and req_delta == 0)
         self.log(f"{role} done in {(time.time() - t) / 60:.1f} min{used}", report=out[-600:])
         if self.aborting:
             raise SystemExit(f"mihenk: {role} stopped, another parallel job stopped the run")
@@ -1016,6 +1124,7 @@ class Run:
         return (rules, t_ - p, -(p / max(t_, 1)), int(elapsed)), p, t_
 
     def evaluate_solvers(self, names):
+        self.set_stage("evaluate-solvers", 50, f"ranking {len(names)} solution(s)")
         dirs = {n: self.dir / f"sol_{n}" for n in names}
         for d in dirs.values():
             self.copy_tests_to(d)
@@ -1042,8 +1151,10 @@ class Run:
         self.log(f"kept solver {best_name} ({key[1]} failing checks in {key[0]} rules)",
                  ranking={n: list(k) for k, n, _ in results})
         if len(names) == 2 and self.minutes_left() > 30:
+            self.set_stage("cross-check", 55, "distinguishing solver a vs solver b")
             self.distinguish(best_name)
         if self.use_reference_model() and self.minutes_left() > 30:
+            self.set_stage("cross-check", 58, "cross-checking against independent model")
             self.distinguish_model()
 
     def model_cmd(self, model=None):
@@ -1673,6 +1784,9 @@ class Run:
         if new:
             git(self.work, "add", "--", *sorted(new))
             git(self.work, "commit", "-qm", f"mihenk: breaker {round_no}")
+        if self.last_call_failed and not new:
+            self.log(f"breaker {round_no}: skipped (upstream/network error, not counted as clean)")
+            return None
         _, _, fails = self.score(self.work)
         stems = {Path(n).stem for n in new}
         found = [(k, t) for k, t in fails if k.split(":")[0] in stems]   # breaker_1 must not match breaker_10
@@ -1689,21 +1803,26 @@ class Run:
             diff += (f"\n... [diff truncated at 40000 of {len(full_diff)} chars; read "
                      f"{', '.join(self.cfg['editable'])} directly in the workspace to inspect the full code]")
         out = self.call("checker", self.work, f"The change (diff from the start of this run):\n{diff}", "goal check")
+        if self.last_call_failed:
+            self.log("goal check: ERROR (upstream/network failure)")
+            return "ERROR", out
         first = last_word(out, ("DONE", "MISSING")) or "DONE"
         self.log(f"goal check: {first}")
         return first, out
 
     def goal_check(self):
         """Tests pass; a read-only checker compares the change with the task. Returns True if work was added."""
-        self.goal_checked = True
         first, out = self.goal_verdict()
+        if first == "ERROR":
+            return False
+        self.goal_checked = True
         if first == "MISSING":
             self.extra_bugs.append(("goal", f"A goal check found the task not fully done:\n{out[:4000]}"))
             return True
         return False
 
     def loop(self):
-        clean_rounds, breaker_round = 0, 1
+        clean_rounds, breaker_round, net_errors = 0, 1, 0
         while self.minutes_left() > 5:
             if self.worker_calls >= self.max_worker_calls:
                 self.log(f"stopping: {self.max_worker_calls} worker calls used")
@@ -1715,19 +1834,36 @@ class Run:
                 fails = [self.extra_bugs[0]]
             if fails:
                 clean_rounds = 0
+                fix_pct = 60 + int(15 * (passed / max(total, 1)))
+                self.set_stage("fix-bugs", fix_pct, f"{passed}/{total} passing, {len(fails)} open failure(s)")
                 tests_txt = "\n".join(f"- {c}" for _, c in self.collect_tests(self.work))
                 self.fix(*fails[0], tests_txt, before=(passed, total))
                 if self.extra_bugs and fails[0] == self.extra_bugs[0]:
                     if self.attempts.get(fails[0][0]) is None or fails[0][0] in self.stuck:
                         self.extra_bugs.pop(0)  # fixed (attempts cleared) or given up
                 continue
+            max_rounds = max(1, int(self.plan.get("breaker_rounds", 6)))
             done = breaker_round > self.plan.get("breaker_rounds", 6) or clean_rounds >= 2
             if done:
-                if not self.plan.get("baseline") and not self.goal_checked and self.goal_check():
-                    continue
+                if not self.plan.get("baseline") and not self.goal_checked:
+                    self.set_stage("goal-check", 94, "verifying full specification coverage")
+                    if self.goal_check():
+                        continue
                 self.log("done: all tests pass" + (" and the goal check found nothing missing" if self.goal_checked else ""))
                 return
-            if self.phase_breaker(breaker_round):
+            brk_frac = max(clean_rounds / 2.0, (breaker_round - 1) / max_rounds)
+            self.set_stage("breaker", 75 + int(17 * min(1.0, brk_frac)),
+                           f"round {breaker_round}/{max_rounds} ({clean_rounds}/2 clean)")
+            brk = self.phase_breaker(breaker_round)
+            if brk is None:
+                net_errors += 1
+                if net_errors >= 3:
+                    self.log("stopping: repeated upstream/network errors in breaker")
+                    return
+                time.sleep(15)
+                continue
+            net_errors = 0
+            if brk:
                 clean_rounds = 0
             else:
                 clean_rounds += 1
@@ -1736,21 +1872,28 @@ class Run:
 
     def main(self):
         self.setup()
+        self.set_stage("planning", 5, f"profile {self.forced_profile or 'auto'}")
         self.phase_plan()
         if self.plan["profile"] == "review":
+            self.set_stage("review", 20, "reviewing codebase")
             self.phase_review()
+            self.set_stage("done", 100, "review finished")
             return
         if self.plan.get("baseline"):
             # the plain single agent: one coder does the whole task, as a user would ask OpenCode directly
             msg = f"Do the task in {self.cfg['task']} completely. Verification command: {self.cfg['basic_test']}"
             self.log("baseline profile: one coder does the whole task")
+            self.set_stage("coder", 15, "single-agent baseline")
             self.call("coder", self.work, msg, "coder", level=self.assess("coder", msg, "coder"))
             self.stage()
             git(self.work, "commit", "-qm", "mihenk: coder")
+            self.set_stage("scoring", 90, "evaluating solution")
             p, t_, fails = self.score(self.work)
             self.external_score(self.work, "final")
             self.log(f"final {p}/{t_}, open failures {len(fails)}")
+            self.set_stage("final-report", 95, "writing final report")
             self.final_report(p, t_, fails)
+            self.set_stage("done", 100, f"final {p}/{t_}")
             return
         tester = self.plan.get("tester", True)
         solvers = int(self.plan.get("solvers", 2)) > 0
@@ -1763,27 +1906,35 @@ class Run:
                 self.prepare_modeler()
             jobs = ([(self.phase_tester, {})] + ([(self.run_modeler, {})] if new_code else [])
                     + [(self.run_solver, {"name": n, "msg": self.solver_message(n), "level": lvl_s}) for n in names])
+            self.set_stage("build-and-test", 10, f"0/{len(jobs)} parallel jobs done")
             self.log(f"tester{', modeler' if new_code else ''} and {len(names)} solver(s) run at the same time")
             self.parallel(jobs)
             self.phase_solvers(names=names)
         else:
             names = self.prepare_solvers() if solvers else None
+            self.set_stage("build-and-test", 10, "sequential tester/modeler/solver phase")
             if tester and self.use_reference_model():
                 self.prepare_modeler()
                 self.phase_tester()
+                self.set_stage("build-and-test", 22, "tester done")
                 self.run_modeler()
+                self.set_stage("build-and-test", 32, "modeler done")
             elif tester:
                 self.phase_tester()
+                self.set_stage("build-and-test", 25, "tester done")
             if solvers:
                 lvl_s = self.assess("solver", self.solver_message("a"), "solver")
-                for n in names:
+                for idx, n in enumerate(names, 1):
                     self.run_solver(n, self.solver_message(n), lvl_s)
+                    self.set_stage("build-and-test", 32 + int(13 * idx / len(names)), f"solver {n} done")
                 self.phase_solvers(names=names)
         self.loop()
         p, t, fails = self.score(self.work)
         self.external_score(self.work, "final")
         self.log(f"final {p}/{t}, open failures {len(fails)}, stuck {sorted(self.stuck)}")
+        self.set_stage("final-report", 97, "writing final report")
         self.final_report(p, t, fails)
+        self.set_stage("done", 100, f"final {p}/{t}")
 
     def final_report(self, passed, total, fails):
         """The only user-facing text: written in the task's language by the reporter role."""

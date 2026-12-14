@@ -16,9 +16,9 @@ The specification in `.mihenk/task.md`, the interface files and the build and te
 ## Steps
 1. Read the specification and the interface (and any existing editable code). Number the rules. For every stateful mode or multi-step lifecycle in the interface, verify how every other read, query or write call behaves while that mode is active, on nested or invalid entry/exit, and on failure; check worst-case time and resource overhead under long repeated sequences.
 2. Before writing code, write at most 15 lines to `.mihenk/solution-notes.md`: the data layout, how each operation works, and how the design meets the hardest rules. Use numbers for every resource limit, including the worst case.
-3. Write the complete solution. Every function of the interface works; nothing is left for later.
-4. Build it and run the basic test. Fix build errors and failures.
-5. Check the hardest rules yourself with a short test of your own (a separate file): limits, faults if the test helpers can inject them, and the rules your notes call hardest.
+3. Write a complete, compiling implementation early (within your first 2–3 tool calls) — every interface function present, nothing left as an empty stub. Do NOT spend many turns rewriting or deleting untested drafts in your head; get a compiling file onto disk first, then refine it against real compiler and test output.
+4. Build it and run the basic test immediately. Fix build errors and failures before doing further design revisions.
+5. Check the hardest rules yourself with a short test of your own (a separate file): limits, faults if the test helpers can inject them, and the rules your notes call hardest. Harden edge cases and resource/speed overhead incrementally, re-running tests after each change.
 
 ## Rules
 - Work in English: your notes, files, test messages and reports are in English even when the task is written in another language. Quote the task's own words verbatim when you refer to them.

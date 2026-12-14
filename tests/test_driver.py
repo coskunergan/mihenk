@@ -1214,6 +1214,122 @@ class ResilienceAndLevelTests(unittest.TestCase):
             parsed = json.loads(r.ensure_model('{"providers": {"p": {"models": {"a": {}}}}}', "p/qwen4"))
             self.assertEqual(parsed["providers"]["p"]["models"]["qwen4"]["limit"]["context"], 262144)
 
+    def test_dynamic_timeout_and_progress_and_level_floor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.deadline = float("inf")
+            p = self._dummy_proxy()
+            p.usage["gen_seconds"] = 0.0
+            r.proxies = [p]
+            # No measurement yet -> base timeout
+            mins, tps = r.role_timeout("solver", 0)
+            self.assertIsNone(tps)
+            self.assertEqual(mins, 45.0)
+            # 40 tok/s -> 2.5x scale (45 * 2.5 = 112.5 min)
+            p.usage["completion"] = 4000
+            p.usage["gen_seconds"] = 100.0
+            mins, tps = r.role_timeout("solver", 0)
+            self.assertAlmostEqual(tps, 40.0, places=2)
+            self.assertAlmostEqual(mins, 112.5, places=2)
+            # Very slow 10 tok/s -> capped at MAX_TIMEOUT_SCALE (3.0x = 135 min)
+            p.usage["completion"] = 1000
+            p.usage["gen_seconds"] = 100.0
+            mins, tps = r.role_timeout("solver", 0)
+            self.assertAlmostEqual(mins, 135.0, places=2)
+            # Fast 150 tok/s -> floor scale 1.0x (45 min)
+            p.usage["completion"] = 15000
+            p.usage["gen_seconds"] = 100.0
+            mins, tps = r.role_timeout("solver", 0)
+            self.assertAlmostEqual(mins, 45.0, places=2)
+            # Explicit deadline still caps dynamic timeout
+            r.deadline = mihenk.time.time() + 20 * 60
+            p.usage["completion"] = 4000
+            p.usage["gen_seconds"] = 100.0
+            mins, _ = r.role_timeout("solver", 0)
+            self.assertLessEqual(mins, 20.1)
+
+            # Stage and progress reporting
+            r.set_stage("build-and-test", 35, "2/4 jobs done")
+            self.assertEqual(r.stage_name, "build-and-test")
+            self.assertEqual(r.progress, 35)
+            log_txt = (r.dir / "log.txt").read_text()
+            self.assertIn("STAGE [ 35%] build-and-test — 2/4 jobs done", log_txt)
+            ev = json.loads((r.dir / "events.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(ev["stage"], "build-and-test")
+            self.assertEqual(ev["progress"], 35)
+
+            # Role-specific job_factor and level-aware floor_budget
+            r.deadline = float("inf")
+            def check_budgets():
+                r.call("tester", r.work, "m", "t", level=2)  # heavy +1 -> level 3
+                self.assertEqual(p.job_cap, 12 * 16000)
+                self.assertEqual(p.floor_budget, 3000)
+                r.call("architect", r.work, "m", "t", level=3)  # heavy +1 -> level 4
+                self.assertEqual(p.floor_budget, 4000)
+            self._with_fake_opencode(tmp, "echo ok\n", check_budgets)
+
+    def test_proxy_aborts_empty_sse_stream_and_content_repeat_loop(self):
+        import http.client
+        import http.server
+        import threading as _th
+
+        mode = ["empty"]
+
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if mode[0] == "empty":
+                    ev = b'data: {"choices":[{"delta":{"content":""}}]}\n\n'
+                    for _ in range(400):
+                        try:
+                            self.wfile.write(ev)
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                else:
+                    unit = "This is a repeated answer sentence that loops forever. "
+                    ev = f'data: {{"choices":[{{"delta":{{"content":{json.dumps(unit)}}}}}]}}\n\n'.encode()
+                    for _ in range(130):
+                        try:
+                            self.wfile.write(ev)
+                            self.wfile.flush()
+                        except OSError:
+                            return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        port = srv.server_address[1]
+        _th.Thread(target=srv.serve_forever, daemon=True).start()
+        proxy = mihenk.BudgetProxy(f"http://127.0.0.1:{port}/v1")
+        proxy.budget = 8000
+        try:
+            # 1. Empty SSE stream aborted after 256 chunks
+            c = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=10)
+            c.request("POST", "/v1/chat/completions", body=b'{"messages":[]}', headers={"Content-Type": "application/json"})
+            body = c.getresponse().read()
+            c.close()
+            self.assertIn(b"data: [DONE]", body)
+            self.assertGreaterEqual(proxy.empty_streams, 1)
+
+            # 2. Content repeat loop aborted and sets loop_detected
+            mode[0] = "loop"
+            c = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=10)
+            c.request("POST", "/v1/chat/completions", body=b'{"messages":[]}', headers={"Content-Type": "application/json"})
+            body = c.getresponse().read()
+            c.close()
+            self.assertIn(b"data: [DONE]", body)
+            self.assertTrue(proxy.loop_detected)
+        finally:
+            proxy.server.shutdown()
+            proxy.server.server_close()
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

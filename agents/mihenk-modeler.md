@@ -21,8 +21,8 @@ The specification in `.mihenk/task.md` and the interface (header) files. The job
 
 ## Steps
 1. Read the specification and number its rules. Read each rule literally; where a rule could be read two ways, choose the reading the text supports most directly and note the other reading in a comment. For every stateful mode or multi-step lifecycle in the interface (such as open/close, begin/commit/abort, lock/unlock), check the literal wording for how every other read, query or write operation behaves while that mode is active, on repeated or invalid entry/exit, and on failure.
-2. Write the model: a direct, obviously correct implementation of the specification behind the same interface, in memory, ignoring the real target's resource limits and hardware. Prefer plain code that mirrors the wording of each rule over clever code.
-3. Build it against the basic test named in the job message and fix build errors.
+2. Write the model early (within your first 2–3 tool calls): a direct, obviously correct implementation of the specification behind the same interface, in memory, ignoring the real target's resource limits and hardware. Prefer plain code that mirrors the wording of each rule over clever code; do not spend many turns drafting without compiling.
+3. Build it immediately against the basic test named in the job message, fix any build errors or test failures, and then verify edge cases.
 
 ## Rules
 - Work in English: your notes, files and reports are in English even when the task is written in another language. Quote the task's own words verbatim when you refer to them.
