@@ -46,7 +46,7 @@ class Fake:
     def __init__(self, run, actions):
         self.run, self.actions, self.calls = run, actions, []
 
-    def __call__(self, role, workdir, message, title, level=None, slot=0, deliverable=None):
+    def __call__(self, role, workdir, message, title, level=None, slot=0, deliverable=None, limit=None):
         self.calls.append(role)
         self.seen = getattr(self, "seen", [])
         self.seen.append({"role": role, "workdir": Path(workdir), "message": message, "deliverable": deliverable})
@@ -1015,6 +1015,7 @@ class ResilienceAndLevelTests(unittest.TestCase):
             lock=threading.Lock(), budget=None, job_cap=None, job_used=0,
             last_prompt_tokens=0, last_activity=0.0, loop_detected=False,
             context_limit=None, usage={"requests": 0, "reasoning": 0, "completion": 0, "prompt": 0},
+            outage_since=None, outages=0, paused=lambda: 0.0,
         )
 
     def _with_fake_opencode(self, tmp, script_body, fn):
@@ -1089,7 +1090,7 @@ class ResilienceAndLevelTests(unittest.TestCase):
             shutil.copy(r.work / "basic.sh", r.dir / "modeler" / "basic.sh")
             calls = []
 
-            def fake_call(role, workdir, message, title, level=None, slot=0):
+            def fake_call(role, workdir, message, title, level=None, slot=0, limit=None):
                 calls.append((role, title))
                 w = Path(workdir)
                 if role == "solver":
@@ -1649,9 +1650,9 @@ class Version4Tests(unittest.TestCase):
             (r.dir / "log.txt").write_text("")
             r.warn_single_model()
             self.assertNotIn("one model", (r.dir / "log.txt").read_text())
-            self.assertEqual(mihenk.MIHENK_VERSION, "4.1")
+            self.assertEqual(mihenk.MIHENK_VERSION, "4.3")
             root = Path(mihenk.__file__).parent
-            self.assertIn("Version 4.1", (root / "README.md").read_text())
+            self.assertIn("Version 4.3", (root / "README.md").read_text())
             self.assertNotIn("65536", (root / "colab" / "connect.sh").read_text())
             self.assertIn("Save the first version", (root / "agents" / "mihenk-modeler.md").read_text())
 
@@ -1821,6 +1822,331 @@ class SlotTests(unittest.TestCase):
                 self.assertEqual(out, names)
                 self.assertEqual(sorted(done), sorted(names))
                 self.assertEqual(peak[0], slots)
+
+
+class Version42Tests(unittest.TestCase):
+    """Gaps found in run 20261215 (mihenk 4.2)."""
+
+    def _chat_server(self, state):
+        """A model server; state["down"] makes it answer like a tunnel whose server is gone."""
+        import http.server
+        import threading
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, body):
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self._send(530 if state.get("down") else 200, b'{"status": "ok"}')
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                state.setdefault("posts", []).append(self.path)
+                if state.get("cut"):          # the answer breaks off in the middle
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"5\r\nhel")
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                if state.get("down"):
+                    self._send(530, b"gone")
+                else:
+                    self._send(state.get("code", 200), b'{"usage": {"completion_tokens": 3, "prompt_tokens": 5}}')
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}/v1"
+
+    def _post(self, port, timeout=20):
+        import urllib.request
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", b'{"messages": []}',
+                                     {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+
+    def _user_config(self, tmp, url):
+        """A home directory whose OpenCode config points at url."""
+        import unittest.mock
+        home = Path(tmp) / "userhome"
+        f = home / ".config" / "opencode" / "opencode.jsonc"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text('{\n  "provider": {\n    "colab": {\n      "options": {"baseURL": "%s"},\n'
+                     '      "models": {}\n    }\n  }\n}\n' % url)
+        patcher = unittest.mock.patch.object(mihenk.Path, "home", staticmethod(lambda: home))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_accepted_fix_is_not_reopened_by_the_words_design_question(self):
+        for text, want in (("No `DESIGN QUESTION:`.", False), ("`DESIGN QUESTION:` none", False),
+                           ("DESIGN QUESTION:\n\nAll tests pass", False),
+                           ("- DESIGN QUESTION: the log has no room for markers", True),
+                           ("**DESIGN QUESTION:** recovery cannot tell A from B", True)):
+            self.assertEqual(bool(mihenk.DESIGN_QUESTION.search("cause: x\n" + text)), want, text)
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.call = Fake(r, {"worker": lambda w, m: (w / "sol.sh").write_text("fixed\n"),
+                              "worker_out": "DESIGN QUESTION: should this be redesigned?"})
+            r.assess = lambda *a, **k: 2
+            r.goal_verdict = lambda: ("DONE", "")
+            r.extra_bugs = [("goal", "something is missing")]
+            r.fix("goal", "something is missing", "")
+            self.assertIsNone(r.attempts.get("goal"), "the accepted fix closes the bug")
+
+    def test_proxy_holds_a_request_until_the_server_is_back_at_a_new_address(self):
+        import threading
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new = {"down": True}, {}
+            old_url, new_url = self._chat_server(old), self._chat_server(new)
+            self._user_config(tmp, old_url)
+            r = make_run(tmp, model="colab/qwen4", upstream_poll_seconds=0.1)
+            r.upstream_url = old_url
+            px = mihenk.BudgetProxy(old_url, hold_seconds=30)
+            self.addCleanup(px.server.server_close)
+            self.addCleanup(px.server.shutdown)
+            r.proxies = [px]
+            got = []
+            th = threading.Thread(target=lambda: got.append(self._post(px.port)))
+            th.start()
+            end = time.time() + 10
+            while px.outage_since is None and time.time() < end:
+                time.sleep(0.02)
+            r.watch_outage(px, "worker", None)
+            self.assertFalse(got, "the request is held, not failed")
+            self.assertIn("went away while worker was running (HTTP 530)", (r.dir / "log.txt").read_text())
+            self._user_config(tmp, new_url)                 # connect.sh wrote the new address
+            time.sleep(0.15)
+            r.watch_outage(px, "worker", None)
+            th.join(10)
+            self.assertEqual(got[0][0], 200)
+            self.assertEqual(new["posts"], ["/v1/chat/completions"])
+            self.assertEqual((r.upstream_url, px.outage_since), (new_url, None))
+            self.assertGreater(px.paused(), 0.1)
+            self.assertIn("worker continues", (r.dir / "log.txt").read_text())
+
+    def test_proxy_passes_other_errors_on_and_never_hangs_on_a_broken_answer(self):
+        import http.client
+        import urllib.error
+        state = {"code": 500}
+        px = mihenk.BudgetProxy(self._chat_server(state), hold_seconds=30)
+        self.addCleanup(px.server.server_close)
+        self.addCleanup(px.server.shutdown)
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self._post(px.port)
+        self.assertEqual((cm.exception.code, px.outages), (500, 0))
+        state["cut"] = True
+        with self.assertRaises((http.client.HTTPException, ConnectionError)):
+            self._post(px.port, timeout=10)                  # a socket timeout here would mean the client hung
+        self.assertEqual(px.outages, 1)
+
+    def test_long_outage_stops_the_run_resumably(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            url = self._chat_server({"down": True})
+            self._user_config(tmp, url)
+            r = make_run(tmp, model="colab/qwen4", upstream_poll_seconds=0, upstream_wait_minutes=0)
+            r.upstream_url = url
+            px = types.SimpleNamespace(outage_since=mihenk.time.time() - 5, outage_logged=False, last_probe=0.0,
+                                       last_error="HTTP 530")
+            p = mihenk.subprocess.Popen(["sleep", "30"], start_new_session=True)
+            with self.assertRaises(SystemExit) as cm:
+                r.watch_outage(px, "worker", p)
+            self.assertIn("resume", cm.exception.code)
+            self.assertNotEqual(p.wait(timeout=5), 0)
+
+    def test_role_that_ended_because_of_the_network_keeps_its_retry(self):
+        import os
+        import unittest.mock
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, retry_delay=0)
+            for h in r.homes:
+                h.mkdir(exist_ok=True)
+            bindir = Path(tmp) / "bin"
+            bindir.mkdir()
+            n = Path(tmp) / "n"
+            # fails three times, then works: two network failures and one ordinary retry
+            (bindir / "opencode").write_text(f"#!/bin/sh\necho x >> {n}\n[ $(wc -l < {n}) -ge 4 ] && echo fine && exit 0\n"
+                                             f"echo error: no\nexit 1\n")
+            (bindir / "opencode").chmod(0o755)
+            oks = iter([True, False, False, True, True])     # before the start, then after each failure
+            r.upstream_ok = lambda: next(oks, True)
+            r.wait_upstream = lambda role: None
+            next(oks)
+            with unittest.mock.patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ['PATH']}"}):
+                out = r.call("worker", r.work, "job", "worker x")
+            self.assertIn("fine", out)
+            self.assertEqual((r.dir / "log.txt").read_text().count("not counted as an attempt"), 2)
+
+    def test_resume_keeps_the_stage_and_hands_on_the_interrupted_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.set_stage("fix-bugs", 74)
+            r.breaker_log = ["round 1 (free search): nothing found"]
+            r.save_state("loop")
+            (r.work / "sol.sh").write_text("# half a fix\n")       # the worker was editing when the run stopped
+            r2 = mihenk.Run.from_state(r.dir)
+            r2.setup = lambda resume=False: None
+            r2.phase_ambiguity = lambda: None
+            r2.loop = r2.finish = lambda: None
+            r2.resume()
+            st = json.loads((r.dir / "state.json").read_text())
+            self.assertEqual((st["stage"], st["progress"], st["breaker_log"]), ("fix-bugs", 74, r.breaker_log))
+            self.assertEqual((r.work / "sol.sh").read_text(), "# stub\n")
+            self.assertIn("+# half a fix", (r.dir / "interrupted.patch").read_text())
+            seen = []
+            r2.call = Fake(r2, {"worker": lambda w, m: seen.append((w / ".mihenk" / "handoff.md").read_text())})
+            r2.assess = lambda *a, **k: 2
+            r2.fix("breaker_1:R1", "x", "")
+            self.assertIn("+# half a fix", seen[0])
+            self.assertIn("never tested", seen[0])
+
+    def test_free_breaker_rounds_start_from_different_sections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / ".mihenk" / "task.md").write_text(
+                "# Job\n## Flash\n## API\n```\n## not a heading\n```\n## Steps\n## Power loss\n## Wear\n")
+            self.assertEqual([r.breaker_focus(n) for n in range(1, 7)],
+                             [[], [], ["Flash", "API", "Steps"], [], ["Power loss", "Wear"], []])
+            fake = Fake(r, {})
+            r.call = fake
+            for n in (1, 2, 3):
+                r.phase_breaker(n)
+            msgs = [s["message"] for s in fake.seen if s["role"] == "breaker"]
+            self.assertNotIn("Start from these sections", msgs[0])
+            self.assertIn("Flash; API; Steps", msgs[2])
+            self.assertIn("round 2 (rule-by-rule round): nothing found", msgs[2])
+            r.cfg["breaker_focus"] = False
+            self.assertEqual(r.breaker_focus(3), [])
+
+    def test_cut_off_breaker_gets_a_follow_up_that_secures_its_finding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.validate = lambda k, t: True
+            seen = []
+
+            def call(role, workdir, message, title, level=None, slot=0, limit=None):
+                seen.append((title, limit, message))
+                if "follow-up" in title:
+                    (r.work / "breaker_6b.sh").write_text("echo 'FAILED: R9 x'; echo 'PASSED 0/1'; exit 1\n")
+                    r.last_call = {"capped": False, "timed_out": False}
+                    return "BUG FOUND"
+                (r.work / "breaker_6.sh").write_text("echo 'PASSED 5/5'\n")
+                (r.work / "b6_scratch.c").write_text("x")
+                r.last_call = {"capped": True, "timed_out": False}
+                return "the deleted key comes back after 345 commits"
+            r.call = call
+            self.assertTrue(r.phase_breaker(6))
+            self.assertEqual(r.breaker_bugs, {"breaker_6b:R9"})
+            self.assertEqual(seen[1][:2], ("breaker 6 follow-up", 15.0))
+            self.assertIn("345 commits", seen[1][2])
+            self.assertIn("b6_scratch.c", seen[1][2])
+            # a breaker that finished by itself and found nothing costs no follow-up
+            seen.clear()
+
+            def clean(role, workdir, message, title, level=None, slot=0, limit=None):
+                seen.append(title)
+                r.last_call = {"capped": False, "timed_out": False}
+                return "`NO BUG FOUND`: tried a, b"
+            r.call = clean
+            r.phase_breaker(7)
+            self.assertEqual(seen, ["breaker 7"])
+
+    def test_solver_that_fails_the_basic_test_leaves_the_vote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "basic.sh").write_text("sh sol.sh\n")
+            r.prepare_solvers()
+            (r.dir / "sol_a" / "sol.sh").write_text("exit 0\n")
+            (r.dir / "sol_b" / "sol.sh").write_text("exit 1\n")
+            voted = []
+            r.vote = lambda: voted.append((r.dir / "sol_b").exists())
+            r.distinguish = lambda best: self.fail("nothing to compare")
+            r.evaluate_solvers(("a", "b"))
+            self.assertEqual(voted, [False])
+            self.assertTrue((r.dir / "dropped_sol_b").exists())
+            self.assertEqual((r.work / "sol.sh").read_text(), "exit 0\n")
+
+    def test_server_line_shows_experts_in_vram(self):
+        metrics = {"engine": {"version": "Basalt 1", "quant": "NVFP4", "kv": "int8", "batch_slots": 3,
+                              "expert_slots": 9731, "expert_total": 10240},
+                   "totals": {"prompt": 3000, "reused": 1000, "prompt_ms": 1000, "written": 90, "decode_ms": 1000},
+                   "hardware_static": {"gpus": [{"name": "NVIDIA L4"}]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            srv = SlotTests._server(self, {"/metrics": metrics})
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            r.upstream_url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+            r.log_server()
+            log = (r.dir / "log.txt").read_text()
+            self.assertIn("experts in VRAM 9731/10240", log)
+            self.assertIn("prefill 2000 tok/s (uncached), decode 90 tok/s", log)
+            r.upstream_url = "http://127.0.0.1:9/v1"
+            r.log_server()                                   # no such endpoint: no line, no error
+            self.assertEqual((r.dir / "log.txt").read_text(), log)
+
+
+class Version43Tests(unittest.TestCase):
+    """The harness of run 20261215 armed faults that never happened (mihenk 4.3)."""
+
+    def test_faults_that_never_fire_go_back_to_the_tester(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            t = r.work / "test_mihenk.sh"
+            t.write_text("echo 'FAULTS single armed=4 fired=4'\necho 'FAULTS sweep armed=5 fired=0'\necho 'PASSED 3/3'\n")
+            r.stage()
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "t")
+            r.prepare_solvers()
+            dirs = [r.dir / "sol_a", r.dir / "sol_b"]
+            self.assertEqual(r.dead_faults(dirs), ["sweep"])
+            fake = Fake(r, {"tester": lambda w, m: (w / "test_mihenk.sh").write_text(
+                "echo 'FAULTS sweep armed=99 fired=99'\necho 'PASSED 3/3'\n")})
+            r.call = fake
+            r.check_faults(dirs)
+            self.assertEqual(fake.calls, ["tester"])
+            self.assertIn("sweep", fake.seen[0]["message"])
+            self.assertNotIn("single", fake.seen[0]["message"])
+            self.assertIn("fired=99", (dirs[0] / "test_mihenk.sh").read_text())
+            self.assertIn("every fault helper", (r.dir / "log.txt").read_text())
+            t.write_text("echo 'PASSED 3/3'\n")                # an interface without faults: nothing to do
+            for d in dirs:
+                r.copy_tests_to(d)
+            r.check_faults(dirs)
+            self.assertEqual(fake.calls, ["tester"])
+
+    def test_harness_defect_from_a_breaker_is_repaired_once_for_all_tests(self):
+        for line, want in (("HARNESS DEFECT: none", False), ("no HARNESS DEFECT: here", False),
+                           (" * HARNESS DEFECT: hs_sweep disarms the cut first", True)):
+            self.assertEqual(bool(mihenk.HARNESS_DEFECT.search("x\n" + line)), want, line)
+        for repaired, kept in (("V=2\n", True), ("exit 3\n", False)):
+            with tempfile.TemporaryDirectory() as tmp:
+                r = make_run(tmp)
+                (r.work / "harness_mihenk.sh").write_text("V=1\n")
+                (r.work / "test_mihenk.sh").write_text(
+                    ". ./harness_mihenk.sh\n[ $V = 1 ] && echo 'PASSED 2/2' && exit 0\n"
+                    "echo 'FAILED: R3 x'\necho 'PASSED 1/2'\nexit 1\n")
+                mihenk.git(r.work, "add", "-A")
+                mihenk.git(r.work, "commit", "-qm", "t")
+                r.validate = lambda k, t: True
+                r.call = Fake(r, {"tester": lambda w, m: (w / "harness_mihenk.sh").write_text(repaired),
+                                  "breaker_out": "NO BUG FOUND\nHARNESS DEFECT: the sweep never cuts"})
+                found = r.phase_breaker(1)
+                self.assertEqual((r.work / "harness_mihenk.sh").read_text(), repaired if kept else "V=1\n")
+                self.assertEqual(found, kept)
+                self.assertEqual(r.breaker_bugs, {"tester:R3"} if kept else set())
+
 
 if __name__ == "__main__":
     unittest.main()

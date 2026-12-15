@@ -20,7 +20,7 @@
   ],
   "model": "colab/qwen4",
   "model_parallel": "colab/qwen4",
-  "parallel": 3,
+  "parallel": 2,
   "context": 262144,
   "context_parallel": 262144
 }

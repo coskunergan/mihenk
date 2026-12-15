@@ -25,8 +25,10 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -38,7 +40,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-MIHENK_VERSION = "4.1"
+MIHENK_VERSION = "4.3"
 STATE_VERSION = 1        # layout of <run>/state.json, the checkpoint `mihenk.py resume` reads
 ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 35, "breaker": 35, "architect": 30, "referee": 20,
                 "assessor": 4, "planner": 4, "reviewer": 25, "merger": 25, "distinguisher": 30, "arbiter": 15,
@@ -49,7 +51,7 @@ BUDGET_TIMEOUT_ROLES = ("architect",)
 BUDGET_TIME_FACTOR = 1.5   # the job's thinking budget plus room for output, tool calls and builds
 EXTEND_STEP_MIN = 10.0     # extension given to a role that is still active and has not written its deliverable
 EXTEND_IDLE_MIN = 5.0      # "active" means output, a model request or a file change within this many minutes
-DRAFT_MARK = "# DRAFT"
+DRAFT_MARK = "# DRAFT"     # first line of a design-change.md the driver saved from an architect that was stopped
 # Every role runs on one model, so the tests, the models and the solutions can share one misreading of the
 # specification; such a misreading passes every own test and fails only an outside one (run 20261214: 243660 of
 # 243660 own checks passed, 12 of 38 hidden checks failed). Even breaker rounds therefore start from the text.
@@ -58,10 +60,23 @@ BREAKER_AUDIT = ("This round is a specification audit. Go through the rules of `
                  "call, order, limit, behaviour during a multi-step operation and after a power loss), and ask "
                  "whether code that follows a different but plausible reading of the same sentence would still "
                  "pass every test. Where it would, write a check that tells the readings apart, take its expected "
-                 "value from the words of the specification and quote them in a comment.\n")     # first line of a design-change.md the driver saved from an architect that was stopped
+                 "value from the words of the specification and quote them in a comment.\n")
+# A worker asks for a design change with a line that starts with this marker. Run 20261215: the line
+# "No `DESIGN QUESTION:`." counted as a question, so a bug that was already fixed went to the architect.
+DESIGN_QUESTION = re.compile(r"^[^\w\n]*DESIGN QUESTION:[^\w\n]*(?!(?:none|no|nothing|n/a)\b)\w", re.M | re.I)
+# Answers of a tunnel or gateway whose model server is gone (Cloudflare: 502, 504, 520-530), or of a server that is
+# still loading (503). Other errors are the server's own answer to a request and go back to OpenCode unchanged.
+UPSTREAM_DOWN = frozenset({502, 503, 504, *range(520, 531)})
+HOLD_SECONDS = 240.0       # how long the proxy holds one request while the model server is away
+NET_RETRIES = 3            # restarts of a role that ended because of the network; they use up no attempt
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 PASSED = re.compile(r"PASSED\s+(\d+)\s*/\s*(\d+)")
 FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
+# The test's own count of injected faults, one line per helper that arms them. Run 20261215: the harness disarmed the
+# power cut just before it ran the operation, so its sweeps armed faults and none ever happened, for the whole run.
+# The tester's model has no device to fail, so the self-proof could not show it.
+FAULTS = re.compile(r"^FAULTS:?\s+(\S+)\s+armed=(\d+)\s+fired=(\d+)", re.M)
+HARNESS_DEFECT = re.compile(r"^[^\w\n]*HARNESS DEFECT:[^\w\n]*(?!(?:none|no|n/a)\b)\w", re.M | re.I)
 BUILD_DIRS = ("target", "build", ".pio", "CMakeFiles", "node_modules", "__pycache__")
 SOLVER_FOCUS = {
     "a": ("Design focus: favour the most direct state representation and explicit invariant checks with minimal "
@@ -167,12 +182,21 @@ class BudgetProxy:
     """Small HTTP proxy between OpenCode and the model server. It adds `reasoning.max_tokens`
     (the current job's thinking budget) to every chat request and counts the tokens used."""
 
-    def __init__(self, upstream, context_limit=None):
-        u = urllib.parse.urlparse(upstream)
-        self.https = u.scheme == "https"
-        self.host, self.port_up = u.hostname, u.port or (443 if self.https else 80)
-        self.path = u.path.rstrip("/")   # OpenCode is pointed at the proxy with the same path, so paths pass unchanged
+    def __init__(self, upstream, context_limit=None, hold_seconds=0.0):
+        self.retarget(upstream)
+        self.path = self.up_path   # OpenCode is pointed at the proxy with the same path, so paths pass unchanged
         self.lock = threading.Lock()     # OpenCode can send requests at the same time
+        # While the model server is away the proxy holds the requests instead of failing them, so the role keeps its
+        # session; Run.watch_outage probes the server and calls mark_up. 0 = no holding (nobody watches).
+        self.hold_seconds = hold_seconds
+        self.up = threading.Event()
+        self.up.set()
+        self.outage_since = None
+        self.outages = 0
+        self.outage_total = 0.0
+        self.outage_logged = False
+        self.last_probe = 0.0
+        self.last_error = ""
         self.budget = None
         self.job_cap = None      # total thinking allowed for the current job
         self.job_used = 0
@@ -192,14 +216,37 @@ class BudgetProxy:
                 pass
 
             def forward(self, body=None):
-                cls = http.client.HTTPSConnection if proxy.https else http.client.HTTPConnection
-                conn = cls(proxy.host, proxy.port_up, timeout=300)
-                try:
-                    self.relay(conn, body)
-                finally:
-                    conn.close()
+                t_end = time.time() + proxy.hold_seconds
+                tries = 0
+                while True:
+                    cls = http.client.HTTPSConnection if proxy.https else http.client.HTTPConnection
+                    conn = cls(proxy.host, proxy.port_up, timeout=300)
+                    hold = proxy.hold_seconds > 0 and tries < 3 and time.time() < t_end
+                    try:
+                        down = self.relay(conn, body, hold)
+                    finally:
+                        conn.close()
+                    if down is None:
+                        return
+                    tries += 1
+                    proxy.report_down(down)
+                    while not proxy.up.wait(0.5) and time.time() < t_end:
+                        if self.client_gone():
+                            break
+                    if self.client_gone():   # the role was stopped: do not generate for nobody
+                        self.close_connection = True
+                        return
 
-            def relay(self, conn, body):
+            def client_gone(self):
+                try:
+                    readable, _, _ = select.select([self.connection], [], [], 0)
+                    return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+                except (OSError, ValueError):
+                    return True
+
+            def relay(self, conn, body, hold=False):
+                """Pass one request on. Returns None when it was answered; with hold, the reason (str) when the
+                model server is away and nothing was sent to the client yet."""
                 headers = {k: v for k, v in self.headers.items()
                            if k.lower() not in ("host", "content-length", "transfer-encoding")}
                 if body is not None:
@@ -216,8 +263,13 @@ class BudgetProxy:
                 nonempty_deltas = 0
                 t_req = time.time()
                 try:
-                    conn.request(self.command, self.path, body=body, headers=headers)
+                    path = self.path
+                    if proxy.up_path != proxy.path and path.startswith(proxy.path):
+                        path = proxy.up_path + path[len(proxy.path):]
+                    conn.request(self.command, path, body=body, headers=headers)
                     r = conn.getresponse()
+                    if hold and r.status in UPSTREAM_DOWN:
+                        return f"HTTP {r.status}"
                     self.send_response(r.status)
                     for k, v in r.getheaders():
                         if k.lower() not in ("transfer-encoding", "connection", "content-length"):
@@ -294,7 +346,14 @@ class BudgetProxy:
                     except OSError:
                         pass  # the client may close as soon as it has the last event
                 except (OSError, http.client.HTTPException) as e:
-                    if not headers_sent:
+                    if not headers_sent and hold:
+                        return str(e) or type(e).__name__
+                    if headers_sent:
+                        # the answer broke off: close the connection, or the client waits for the rest forever
+                        self.close_connection = True
+                        if proxy.hold_seconds > 0:
+                            proxy.report_down(str(e) or type(e).__name__)
+                    else:
                         err = json.dumps({"error": {"message": f"upstream proxy error: {e}"}}).encode()
                         self.send_response(502)
                         self.send_header("Content-Type", "application/json")
@@ -356,6 +415,38 @@ class BudgetProxy:
         self.server = QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def retarget(self, upstream):
+        """Send the requests to this base URL from now on."""
+        u = urllib.parse.urlparse(upstream)
+        self.https = u.scheme == "https"
+        self.host, self.port_up = u.hostname, u.port or (443 if self.https else 80)
+        self.up_path = u.path.rstrip("/")
+
+    def report_down(self, error):
+        with self.lock:
+            self.last_error = str(error)[:200]
+            if self.outage_since is None:
+                self.outage_since = time.time()
+                self.outages += 1
+                self.last_probe = 0.0
+                self.outage_logged = False
+                self.up.clear()
+
+    def mark_up(self):
+        """The model server answers: let the held requests go. Returns the length of the outage in seconds."""
+        with self.lock:
+            length = time.time() - self.outage_since if self.outage_since is not None else 0.0
+            self.outage_total += length
+            self.outage_since = None
+            self.last_activity = time.time()
+            self.up.set()
+        return length
+
+    def paused(self):
+        """Seconds the model server was away so far; a role's clock does not run during them."""
+        with self.lock:
+            return self.outage_total + (time.time() - self.outage_since if self.outage_since is not None else 0.0)
 
     def count(self, tail, streamed_reasoning=0, elapsed=0.0):
         """Read the usage block from the end of a response (a streamed SSE response or plain JSON)."""
@@ -455,6 +546,9 @@ class Run:
         self.stage_name = "setup"
         self.progress = 0
         self.last_call_failed = False
+        self.last_call = {}              # how the last role ended: {"capped": bool, "timed_out": bool}
+        self.breaker_log = []            # one line per breaker round: its kind, its focus, what it found
+        self.interrupted = None          # diff of a worker that was running when the run stopped (see resume)
         # loop counters live on the run (not in loop()) so that a checkpoint can save them
         self.clean_rounds, self.breaker_round, self.net_errors = 0, 1, 0
         self.breaker_bugs = set()        # bug keys a breaker found
@@ -556,7 +650,8 @@ class Run:
             (cfg_dir / "agents").mkdir(parents=True, exist_ok=True)
             slot_text = text
             if base and self.budgets:
-                proxy = BudgetProxy(base.group(1), context_limit=ctx_lim)
+                proxy = BudgetProxy(base.group(1), context_limit=ctx_lim,
+                                    hold_seconds=float(self.cfg.get("upstream_hold_seconds", HOLD_SECONDS)))
                 self.proxies.append(proxy)
                 slot_text = (text[:base.start()] + f'"baseURL": "http://127.0.0.1:{proxy.port}{proxy.path}"'
                              + text[base.end():])
@@ -573,6 +668,7 @@ class Run:
             self.make_workspace(self.work)
         self.log(f"setup (mihenk {MIHENK_VERSION})", run_dir=str(self.dir), project=str(self.project),
                  model=self.cfg["model"], slots=slots, resume=resume)
+        self.log_server()
 
     def base_url(self, text):
         """The baseURL of the run model's provider, outside comments."""
@@ -716,11 +812,13 @@ class Run:
                     pass
         return latest
 
-    def call(self, role, workdir, message, title, level=None, slot=0, deliverable=None):
+    def call(self, role, workdir, message, title, level=None, slot=0, deliverable=None, limit=None):
         """Run one role with OpenCode in a fresh session at a thinking level. Returns the role's whole output.
         deliverable: the file the role must write. For a role in budget_timeout_roles that is still active when its
         time runs out and has not written it yet, the limit is extended in EXTEND_STEP_MIN steps, up to
-        "<role>_max_minutes" in mihenk.json (default twice the limit)."""
+        "<role>_max_minutes" in mihenk.json (default twice the limit). limit: a lower time limit in minutes.
+        While the model server is away the role keeps its session and its clock stops (watch_outage); a role that
+        ends because of the network is started again without using up its one retry."""
         if level is None:
             level = ROLE_START.get(role, 2)
         floor = ROLE_MIN.get(role, 0)
@@ -767,7 +865,8 @@ class Run:
         stall_limit = float(self.cfg.get("stall_timeout", 600))
         retry_delay = float(self.cfg.get("retry_delay", 2.0))
         out = ""
-        for attempt in range(2):
+        attempt = net_retries = 0
+        while True:
             if proxy:
                 with proxy.lock:
                     proxy.budget = BUDGET_LEVELS[level]
@@ -776,6 +875,8 @@ class Run:
                     proxy.last_activity = time.time()
                     proxy.loop_detected = False
             t_attempt = time.time()
+            outages_before = proxy.outages if proxy else 0
+            paused_before = proxy.paused() if proxy else 0.0
             p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                  errors="replace", start_new_session=True)
             self.running[slot] = p
@@ -800,13 +901,20 @@ class Run:
             last_fs_mtime = self.latest_mtime(workdir) if watch_fs else 0.0
             try:
                 while p.poll() is None:
+                    if proxy and proxy.outage_since is not None:
+                        self.watch_outage(proxy, role, p)
+                        time.sleep(0.2)
+                        continue
                     now = time.time()
                     minutes, live_tps = self.role_timeout(role, slot, level)
+                    if limit is not None:
+                        minutes = min(minutes, float(limit))
+                    paused = proxy.paused() - paused_before if proxy else 0.0
                     if watch_fs and now - last_fs_check >= 2.0:
                         last_fs_mtime = self.latest_mtime(workdir)
                         last_fs_check = now
                     last_act = max(last_io[0], proxy.last_activity if proxy else 0.0, last_fs_mtime)
-                    if now - t_attempt >= (minutes + extra_min) * 60:
+                    if now - t_attempt - paused >= (minutes + extra_min) * 60:
                         cap = float(self.cfg.get(f"{role}_max_minutes", 2 * minutes))
                         if (extendable and not deliverable.exists()
                                 and now - last_act <= EXTEND_IDLE_MIN * 60
@@ -843,11 +951,20 @@ class Run:
                         p.stdout.close()
                     except OSError:
                         pass
+            if (not self.aborting and not timed_out and p.returncode != 0 and net_retries < NET_RETRIES
+                    and self.minutes_left() > 5
+                    and ((proxy and proxy.outages > outages_before) or not self.upstream_ok())):
+                net_retries += 1
+                self.log(f"{role} ended because of the network; started again (not counted as an attempt)")
+                self.wait_upstream(role)
+                time.sleep(retry_delay)
+                continue
             if not self.aborting and (stalled or (not timed_out and p.returncode != 0)) and attempt == 0 and self.minutes_left() > 5:
                 self.log(f"WARNING: {role} {'stalled' if stalled else f'exited with code {p.returncode}'}; retrying once")
                 if stalled:
                     level = min(level + 1, ROLE_MAX.get(role, len(BUDGET_LEVELS) - 1))
                 time.sleep(retry_delay)
+                attempt += 1
                 continue
             break
         (self.dir / "reports").mkdir(exist_ok=True)
@@ -872,6 +989,7 @@ class Run:
             used = (f", level {level} ({BUDGET_LEVELS[level]} tokens/request, {proxy.job_cap} per job{capped}), "
                     f"{d['requests']} requests, "
                     f"thinking {d['reasoning']}, output {d['completion']}{tps_str}")
+        self.last_call = {"capped": bool(proxy and proxy.job_used >= proxy.job_cap), "timed_out": timed_out}
         self.last_call_failed = (p.returncode != 0 and not timed_out and req_delta == 0)
         self.log(f"{role} done in {(time.time() - t) / 60:.1f} min{used}", report=out[-600:])
         if self.aborting:
@@ -937,22 +1055,105 @@ class Run:
 
     def wait_upstream(self, role):
         """Before a role starts: if the model server does not answer (a Colab tunnel closed or changed its
-        address), wait for it instead of letting the role fail and use up a fix attempt. After
+        address), wait for it, reading the address from the OpenCode config again, instead of letting the role fail and use up a fix attempt. After
         "upstream_wait_minutes" (default 20) the run stops; `mihenk.py resume` continues it from the last
         checkpoint, with the address in the OpenCode config read again."""
-        if self.upstream_ok():
+        if self.upstream_back():
             return
         limit = float(self.cfg.get("upstream_wait_minutes", 20))
-        self.log(f"WARNING: model server {self.upstream_url} does not answer; {role} waits up to {limit:g} min")
+        self.log(f"WARNING: model server {self.upstream_url} does not answer; {role} waits up to {limit:g} min. "
+                 f"A new address (connect.sh) is picked up from the OpenCode config")
         t = time.time()
         while time.time() - t < limit * 60 and self.minutes_left() > 1:
             time.sleep(float(self.cfg.get("upstream_poll_seconds", 30)))
-            if self.upstream_ok():
+            if self.upstream_back():
                 self.log(f"model server answers again after {(time.time() - t) / 60:.1f} min")
                 return
-        raise SystemExit(f"mihenk: the model server {self.upstream_url} did not answer for {limit:g} minutes. "
-                         f"Start it again (for Colab: connect.sh with the new address), then continue with: "
-                         f"python3 {Path(__file__).resolve()} resume {self.dir}")
+        raise SystemExit(self.upstream_gone(limit))
+
+    def upstream_gone(self, limit):
+        return (f"mihenk: the model server {self.upstream_url} did not answer for {limit:g} minutes. "
+                f"Start it again (for Colab: connect.sh with the new address), then continue with: "
+                f"python3 {Path(__file__).resolve()} resume {self.dir}")
+
+    def upstream_back(self):
+        """True if the model server answers, at its old address or at a new one in the OpenCode config. Requests
+        the proxies hold are then let go."""
+        if not self.upstream_ok() and not (self.refresh_upstream() and self.upstream_ok()):
+            return False
+        for proxy in self.proxies:
+            if proxy.outage_since is not None:
+                proxy.mark_up()
+        return True
+
+    def refresh_upstream(self):
+        """Read the model server's address from the user's OpenCode config again: a Colab tunnel that reopens has a
+        new one, and connect.sh writes it there. Returns True if it changed. Run 20261215 had to be stopped and
+        resumed by hand after each of its tunnel drops."""
+        user_cfg = Path.home() / ".config" / "opencode" / "opencode.jsonc"
+        try:
+            m = self.base_url(user_cfg.read_text())
+        except (OSError, ValueError):
+            return False
+        with self.lock:
+            old, new = self.upstream_url, m.group(1) if m else None
+            if not old or not new or new == old:
+                return False
+            self.upstream_url = new
+            for proxy in self.proxies:
+                proxy.retarget(new)
+            if not self.proxies:     # --no-budget: the private configs hold the address itself
+                for home in self.homes:
+                    f = home / ".config" / "opencode" / "opencode.jsonc"
+                    if f.exists():
+                        f.write_text(f.read_text().replace(f'"{old}"', f'"{new}"'))
+        self.log(f"model server address changed: {old} -> {new}")
+        return True
+
+    def watch_outage(self, proxy, role, p):
+        """A request of a running role found the model server away. Probe it every "upstream_poll_seconds"; the
+        proxy holds the role's requests meanwhile. After "upstream_wait_minutes" the run stops resumably."""
+        now = time.time()
+        if now - proxy.last_probe < float(self.cfg.get("upstream_poll_seconds", 30)):
+            return
+        proxy.last_probe = now
+        since, logged = proxy.outage_since, proxy.outage_logged
+        if since is None:
+            return                   # another slot saw the server come back
+        if self.upstream_back():
+            if logged:
+                self.log(f"model server answers again after {(time.time() - since) / 60:.1f} min; {role} continues")
+            return
+        limit = float(self.cfg.get("upstream_wait_minutes", 20))
+        if not logged:
+            proxy.outage_logged = True
+            self.log(f"WARNING: model server {self.upstream_url} went away while {role} was running "
+                     f"({proxy.last_error}); {role} is held for up to {limit:g} min. A new address (connect.sh) is "
+                     f"picked up from the OpenCode config")
+        if now - since >= limit * 60:
+            kill_proc(p)
+            raise SystemExit(self.upstream_gone(limit))
+
+    def log_server(self):
+        """What the model server says about itself (Basalt's /metrics). Experts outside the VRAM are computed on the
+        CPU and slow a run down; the log should show that."""
+        if not self.upstream_url:
+            return
+        root = re.sub(r"/v1/?$", "", self.upstream_url.rstrip("/"))
+        try:
+            with urllib.request.urlopen(root + "/metrics", timeout=15) as r:
+                j = json.loads(r.read().decode("utf-8", "replace"))
+            e, t = j["engine"], j.get("totals") or {}
+            gpu = ((j.get("hardware_static") or {}).get("gpus") or [{}])[0].get("name", "GPU ?")
+            msg = f"model server: {e.get('version')}, {gpu}, {e.get('quant')}, kv {e.get('kv')}, {e.get('batch_slots')} slots"
+            if e.get("expert_total"):
+                msg += f", experts in VRAM {e.get('expert_slots')}/{e['expert_total']}"
+            if t.get("prompt_ms") and t.get("decode_ms"):
+                msg += (f"; since its start prefill {(t['prompt'] - t['reused']) / t['prompt_ms'] * 1000:.0f} tok/s "
+                        f"(uncached), decode {t['written'] / t['decode_ms'] * 1000:.0f} tok/s per request")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+            return     # llama.cpp and others have no such endpoint, or another format
+        self.log(msg)
 
     def stop_on_signal(self, signum, _frame):
         """SIGTERM/SIGINT: stop the running roles with their process groups (without --sandbox nothing else
@@ -1357,7 +1558,8 @@ class Run:
             self.call("solver", d,
                       f"Your solution in {', '.join(self.cfg['editable'])} does not build or fails the basic test. "
                       f"Fix all build errors and failures now:\n{b_fails[0][1][-4000:]}",
-                      f"solver {name} recovery", level=min(level + 1, ROLE_MAX["solver"]), slot=slot)
+                      f"solver {name} recovery", level=min(level + 1, ROLE_MAX["solver"]), slot=slot,
+                      limit=float(self.cfg.get("solver_recovery_minutes", 30)))
             _, _, b_fails = self.score(d, [("basic", self.cfg["basic_test"])])
         # only a solution that builds and passes the basic test is worth reusing
         if b_fails:
@@ -1394,8 +1596,18 @@ class Run:
     def evaluate_solvers(self, names):
         self.set_stage("evaluate-solvers", 50, f"ranking {len(names)} solution(s)")
         dirs = {n: self.dir / f"sol_{n}" for n in names}
+        if len(names) == 2:
+            # a solution that does not build would fail every check and turn the vote against right tests
+            broken = [n for n, d in dirs.items() if self.score(d, [("basic", self.cfg["basic_test"])])[2]]
+            if len(broken) == 1:
+                n = broken[0]
+                shutil.rmtree(self.dir / f"dropped_sol_{n}", ignore_errors=True)
+                os.replace(dirs.pop(n), self.dir / f"dropped_sol_{n}")
+                names = [x for x in names if x != n]
+                self.log(f"solver {n} dropped: it fails the basic test and the other solution passes it")
         for d in dirs.values():
             self.copy_tests_to(d)
+        self.check_faults(list(dirs.values()))
         if len(names) == 2:
             self.diff_solutions()
         # clean the test before it decides anything: checks most implementations fail are settled first
@@ -1587,7 +1799,12 @@ class Run:
                  failing={k: [x[0] for x in v] for k, v in failing.items()})
         own = self.impl_dir("tester model", model)
         settled = 0
+        t_vote = time.time()
+        cap = float(self.cfg.get("vote_max_minutes", 120))
         for key in suspicious[:limit]:
+            if (time.time() - t_vote) / 60 >= cap:
+                self.log(f"vote: vote_max_minutes ({cap:g}) used")
+                break
             if self.minutes_left() < 30:
                 break
             settled += 1
@@ -1646,18 +1863,20 @@ class Run:
             (d / f).unlink(missing_ok=True)
         return d
 
-    def tester_fix(self, key, text, file, report):
+    def tester_fix(self, key, text, file, report, job=None):
         """The tester fixes one check, and its model if the model shares the mistake. The fixed test must
-        pass on the fixed model, otherwise both are undone."""
+        pass on the fixed model, otherwise both are undone. job: another task than a wrong check."""
         m = self.cfg["model_file"]
         hidden = self.dir / "private" / m
         backup = hidden.read_bytes() if hidden.exists() else None
         if backup is not None:
             shutil.copy(hidden, self.work / m)
         self.call("tester", self.work,
-                  f"This check of your test was found wrong against the specification:\n{text}\n\n"
-                  f"Evidence:\n{report[:8000]}\n\nFix only this check in `{file}` so that it enforces exactly "
-                  f"what the specification requires. Keep everything else."
+                  (f"{job}\n{text}\n\nEvidence:\n{report[:8000]}\n\nKeep every check and the names and parameters "
+                   f"of the harness functions: other tests use them." if job else
+                   f"This check of your test was found wrong against the specification:\n{text}\n\n"
+                   f"Evidence:\n{report[:8000]}\n\nFix only this check in `{file}` so that it enforces exactly "
+                   f"what the specification requires. Keep everything else.")
                   + (f" If your model `{m}` makes the same mistake, fix it too; the test must pass on it."
                      if backup is not None else ""), f"tester fix {key}")
         bad = self.revert_tracked(keep=[file, self.cfg["harness_file"], m])
@@ -1676,6 +1895,67 @@ class Run:
         self.stage()
         git(self.work, "commit", "-qm", f"mihenk: tester fix {key}")
         return True
+
+    def dead_faults(self, dirs):
+        """Fault helpers of the tester's test that arm faults but never cause one, on every given solution.
+        None if the test prints no FAULTS line."""
+        seen = {}
+        for d in dirs:
+            try:
+                r = run_cmd(self.test_cmd(self.cfg["tester_file"]), cwd=d, timeout=self.cfg["test_timeout"])
+            except subprocess.TimeoutExpired:
+                continue
+            for name, armed, fired in FAULTS.findall(r.stdout + r.stderr):
+                a, f = seen.get(name, (0, 0))
+                seen[name] = (a + int(armed), f + int(fired))
+        if not seen:
+            return None
+        return sorted(n for n, (a, f) in seen.items() if a > 0 and f == 0)
+
+    def check_faults(self, dirs):
+        """Before the test judges anything: do its injected faults really happen in the solutions?"""
+        if not (self.work / self.cfg["tester_file"]).exists():
+            return
+        for attempt in range(3):
+            dead = self.dead_faults(dirs)
+            if dead is None:
+                self.log("fault check: the test prints no FAULTS line")
+                return
+            if not dead:
+                self.log("fault check: every fault helper of the test causes faults")
+                return
+            self.log(f"fault check: armed but never fired: {', '.join(dead)}")
+            if attempt == 2 or not self.tester_fix(
+                    "faults", "Helpers: " + ", ".join(dead), self.cfg["tester_file"],
+                    "Run against real solutions, these helpers print armed > 0 and fired = 0 in their FAULTS line.",
+                    job="Your test arms faults that never happen, so the recovery rules are not tested. Usual causes: the "
+                        "fault is disarmed before the operation runs, or armed for a step the operation never reaches. "
+                        f"Fix the helpers in `{self.cfg['harness_file']}` or `{self.cfg['tester_file']}`:"):
+                self.log("WARNING: these faults are still not tested")
+                return
+            for d in dirs:
+                self.copy_tests_to(d)
+
+    def harness_defect(self, round_no, report):
+        """A breaker reported a defect in the shared harness: the tester repairs it, so every test profits and not
+        only the breaker's own copy. Returns the keys of the bugs the repaired harness shows."""
+        m = HARNESS_DEFECT.search(report)
+        if not m or not (self.work / self.cfg["harness_file"]).exists() or self.minutes_left() < 30:
+            return []
+        self.log(f"breaker {round_no} reports a harness defect; the tester repairs it")
+        before = {k for k, _ in self.score(self.work)[2]}
+        head = git(self.work, "rev-parse", "HEAD").strip()
+        if not self.tester_fix(f"harness defect (round {round_no})", f"Harness: `{self.cfg['harness_file']}`",
+                               self.cfg["tester_file"], report[m.start():m.start() + 4000],
+                               job="Another tester reports a defect in your shared harness. Check the claim against the "
+                                   "code; if it is true, repair the harness, otherwise change nothing."):
+            return []
+        new = [(k, t) for k, t in self.score(self.work)[2] if k not in before]
+        if any(":" not in k for k, _ in new):      # a test that does not build or crashes now
+            git(self.work, "reset", "-q", "--hard", head)
+            self.log("the repaired harness breaks existing tests; repair undone")
+            return []
+        return [k for k, t in new if self.validate(k, t)]
 
     def validate(self, key, text):
         """Is a failing check right? Two referees must agree. A wrong tester check goes back to the tester;
@@ -1909,6 +2189,13 @@ class Run:
                 self.breaker_stuck_streak += 1
                 self.log(f"breaker findings given up on in a row: {self.breaker_stuck_streak}")
             return
+        if self.interrupted:
+            handoff_file.parent.mkdir(exist_ok=True)
+            with open(handoff_file, "a") as f:
+                f.write("\n# Unfinished change of an interrupted worker\nThe run stopped while a worker was editing. Its "
+                        "change is not in the source and was never tested; reuse only what you can confirm.\n\n"
+                        "```diff\n" + self.interrupted + "\n```\n")
+            self.interrupted = None
         extra = ""
         if design.exists() and n >= 2:
             extra = (" Read the architect's unfinished analysis in .mihenk/design-change.md: it is a draft, so check "
@@ -1930,6 +2217,12 @@ class Run:
                f"Finish criterion: the failure above no longer appears.\n"
                f"Also run every test command, nothing else may break:\n{tests_txt}")
         report = self.call("worker", self.work, job, f"worker {key} #{n + 1}", level=self.assess("worker", job, key))
+        if (self.last_call_failed and self.net_errors < 3
+                and not git(self.work, "status", "--porcelain", "--", *self.cfg["editable"]).strip()):
+            self.net_errors += 1
+            self.attempts[key] = n      # kept, not removed: the loop reads a missing entry as "fixed"
+            self.log(f"worker {key}: no answer from the model; not counted as an attempt")
+            return
         self.attempts[key] = n + 1
         # only the editable files are the worker's to change: tests, harness, interface and simulator stay
         bad = self.revert_tracked(keep=self.cfg["editable"]) + self.remove_new_tests()
@@ -1960,6 +2253,7 @@ class Run:
                 handoff_file.unlink(missing_ok=True)
                 if key in self.breaker_bugs:
                     self.breaker_stuck_streak = 0   # the harness can still fix what the breakers find
+                return      # fixed: whatever else the report says must not open the bug again
             else:
                 self.attempts[key] = n   # progress: this attempt does not count toward giving up
         else:
@@ -1971,7 +2265,7 @@ class Run:
                 and key not in self.validated and not self.validate(key, text):
             self.attempts.pop(key, None)
             return
-        if "DESIGN QUESTION:" in report and self.attempts.get(key, 0) < 2:
+        if DESIGN_QUESTION.search(report) and self.attempts.get(key, 0) < 2:
             self.attempts[key] = 2   # go to the architect next
 
     def stage(self):
@@ -2083,22 +2377,27 @@ class Run:
                 + [str(p.relative_to(self.work)) for p in self.work.glob(self.cfg["breaker_glob"])]
                 if (self.work / f).exists()]
 
-    def phase_breaker(self, round_no):
+    def breaker_focus(self, round_no):
+        """The sections of the specification an odd round after the first starts from, so that the free rounds do not
+        search the same place again. Taken from the task's own headings, never from an outside result."""
+        if not self.cfg.get("breaker_focus", True) or round_no < 3 or round_no % 2 == 0:
+            return []
+        f = self.work / ".mihenk" / "task.md"
+        text = re.sub(r"```.*?```", "", f.read_text(errors="replace") if f.exists() else "", flags=re.S)
+        heads = re.findall(r"^#{2,3}[ \t]+(.+?)[ \t#]*$", text, re.M)
+        parts = max(1, (int(self.plan.get("breaker_rounds", 6)) + 1) // 2 - 1)     # odd rounds after round 1
+        if len(heads) < 2:
+            return []
+        size = -(-len(heads) // parts)
+        k = ((round_no - 3) // 2) % -(-len(heads) // size)
+        return heads[k * size:(k + 1) * size]
+
+    def breaker_call(self, message, title, commit, **kw):
+        """Run a breaker and judge the tests it added. Returns (keys of the bugs found or None after a
+        network error, new files, report, how the call ended)."""
         before = {str(p.relative_to(self.work)) for p in self.work.glob(self.cfg["breaker_glob"])}
-        tpath = Path(self.cfg["tester_file"])
-        bfile = str(tpath.parent / f"breaker_{round_no}{tpath.suffix}")
-        (self.work / bfile).parent.mkdir(parents=True, exist_ok=True)
-        harness = self.cfg["harness_file"]
-        audit = self.cfg.get("breaker_audit", True) and round_no % 2 == 0
-        if audit:
-            self.log(f"breaker {round_no}: specification audit round")
-        report = self.call("breaker", self.work,
-                           (BREAKER_AUDIT + self.ambiguity_note("tester") + "\n" if audit else "")
-                           + f"Find a violation the current tests miss. Name your test file `{bfile}`.\n"
-                           f"Use the harness `{harness}`" + ("" if (self.work / harness).exists() else " (missing in this run)")
-                           + f" and the coverage map `.mihenk/coverage.md`.\n"
-                           f"It is built and run with: {self.test_cmd(bfile)}",
-                           f"breaker {round_no}")
+        report = self.call("breaker", self.work, message, title, **kw) or ""
+        ended, failed = dict(self.last_call), self.last_call_failed   # the referees below overwrite both
         new = {str(p.relative_to(self.work)) for p in self.work.glob(self.cfg["breaker_glob"])} - before
         undone = self.revert_tracked()   # the breaker only adds its test: source, tests and harness stay as they were
         if undone:
@@ -2115,17 +2414,65 @@ class Run:
                 self.log(f"breaker test {n} does not build or run; removed")
         if new:
             git(self.work, "add", "--", *sorted(new))
-            git(self.work, "commit", "-qm", f"mihenk: breaker {round_no}")
-        if self.last_call_failed and not new:
-            self.log(f"breaker {round_no}: skipped (upstream/network error, not counted as clean)")
-            return None
+            git(self.work, "commit", "-qm", commit)
+        if failed and not new:
+            return None, new, report, ended
         _, _, fails = self.score(self.work)
         stems = {Path(n).stem for n in new}
         found = [(k, t) for k, t in fails if k.split(":")[0] in stems]   # breaker_1 must not match breaker_10
-        found = [k for k, t in found if self.validate(k, t)]
+        return [k for k, t in found if self.validate(k, t)], new, report, ended
+
+    def phase_breaker(self, round_no):
+        tpath = Path(self.cfg["tester_file"])
+        bfile = str(tpath.parent / f"breaker_{round_no}{tpath.suffix}")
+        (self.work / bfile).parent.mkdir(parents=True, exist_ok=True)
+        harness = self.cfg["harness_file"]
+        audit = self.cfg.get("breaker_audit", True) and round_no % 2 == 0
+        focus = [] if audit else self.breaker_focus(round_no)
+        if audit:
+            self.log(f"breaker {round_no}: specification audit round")
+        elif focus:
+            self.log(f"breaker {round_no}: starts from {', '.join(focus)}")
+        start = (f"Start from these sections of the specification and their interplay with the rest: "
+                 f"{'; '.join(focus)}. Go elsewhere only when you find nothing there.\n" if focus else "")
+        earlier = ("Earlier rounds (their tests are in the project; look for something else):\n"
+                   + "\n".join(f"- {x}" for x in self.breaker_log) + "\n" if self.breaker_log else "")
+        use = (f"Use the harness `{harness}`" + ("" if (self.work / harness).exists() else " (missing in this run)")
+               + " and the coverage map `.mihenk/coverage.md`.\n")
+        found, new, report, ended = self.breaker_call(
+            (BREAKER_AUDIT + self.ambiguity_note("tester") + "\n" if audit else "")
+            + f"Find a violation the current tests miss. Name your test file `{bfile}`.\n{start}{earlier}{use}"
+            f"It is built and run with: {self.test_cmd(bfile)}",
+            f"breaker {round_no}", f"mihenk: breaker {round_no}")
+        if found is None:
+            self.log(f"breaker {round_no}: skipped (upstream/network error, not counted as clean)")
+            return None
+        says_bug = bool(re.search(r"^[^\w\n]*BUG FOUND", report, re.M))
+        cut = ended.get("capped") or ended.get("timed_out")
+        if not found and (cut or says_bug) and self.cfg.get("breaker_rescue", True) and self.minutes_left() > 20:
+            # Run 20261215: breaker 6 reproduced a bug in a scratch file, was stopped at its budget, and left a test
+            # that passed; the round counted as clean.
+            rfile = str(tpath.parent / f"breaker_{round_no}b{tpath.suffix}")
+            scratch = git(self.work, "ls-files", "--others", "--exclude-standard").split()
+            self.log(f"breaker {round_no}: {'stopped at its limit' if cut else 'reports a bug its test does not show'}; "
+                     f"a short follow-up secures its finding")
+            more, new2, report2, _ = self.breaker_call(
+                f"An earlier breaker session ended before its finding was secured in a test. The end of its output is "
+                f"below. If it shows a violation of the specification, write the shortest deterministic test that "
+                f"fails because of it as `{rfile}` and run it. Do not search for other bugs. If it shows none, answer "
+                f"`NO BUG FOUND`.\n{use}It is built and run with: {self.test_cmd(rfile)}\n"
+                f"Scratch files still in the project: {', '.join(scratch[:20]) or '(none)'}\n\n"
+                f"End of the earlier output:\n{report[-8000:]}",
+                f"breaker {round_no} follow-up", f"mihenk: breaker {round_no} follow-up",
+                limit=float(self.cfg.get("breaker_rescue_minutes", 15)))
+            found, new = more or [], new | new2
+            report += "\n" + report2
+        found = found + [k for k in self.harness_defect(round_no, report) if k not in found]
         self.breaker_bugs.update(found)
+        kind = "rule-by-rule round" if audit else f"from {', '.join(focus)}" if focus else "free search"
+        self.breaker_log.append(f"round {round_no} ({kind}): {', '.join(found) if found else 'nothing found'}")
         self.log(f"breaker {round_no}: {'bug found' if found else 'nothing found'}", new_files=sorted(new),
-                 says_bug="BUG FOUND" in report)
+                 says_bug=says_bug)
         return bool(found)
 
     def goal_verdict(self):
@@ -2262,6 +2609,10 @@ class Run:
                     + [(self.run_solver, {"name": n, "msg": self.solver_message(n), "level": lvl_s}) for n in names])
             self.set_stage("build-and-test", 10, f"0/{len(jobs)} parallel jobs done")
             self.log(f"tester{', modeler' if new_code else ''} and {len(names)} solver(s) run at the same time")
+            if len(jobs) > len(self.homes):
+                self.log(f"{len(jobs)} jobs on {len(self.homes)} slots: {len(jobs) - len(self.homes)} of them start "
+                         f"when a slot is free" + ('; "solvers": 1 in mihenk.json saves the second solver\'s time'
+                                                   if len(names) > 1 else ""))
             self.parallel(jobs)
             self.phase_solvers(names=names)
         else:
@@ -2290,6 +2641,7 @@ class Run:
         self.save_state("final")
         p, t, fails = self.score(self.work)
         self.external_score(self.work, "final")
+        self.log_server()
         self.log(f"final {p}/{t}, open failures {len(fails)}, stuck {sorted(self.stuck)}")
         self.set_stage("final-report", 97, "writing final report")
         self.final_report(p, t, fails)
@@ -2321,7 +2673,8 @@ class Run:
               "worker_calls": self.worker_calls, "plan": self.plan, "known_totals": self.known_totals,
               "clean_rounds": self.clean_rounds, "breaker_round": self.breaker_round, "net_errors": self.net_errors,
               "breaker_bugs": sorted(self.breaker_bugs), "breaker_stuck_streak": self.breaker_stuck_streak,
-              "breaker_started": self.breaker_started, "resume_notes": self.resume_notes}
+              "breaker_started": self.breaker_started, "breaker_log": self.breaker_log,
+              "resume_notes": self.resume_notes}
         tmp = self.dir / "state.json.tmp"
         tmp.write_text(json.dumps(st, indent=1))
         os.replace(tmp, self.dir / "state.json")
@@ -2365,12 +2718,15 @@ class Run:
         self.breaker_bugs = set(st.get("breaker_bugs", []))
         self.breaker_stuck_streak = int(st.get("breaker_stuck_streak", 0))
         self.breaker_started = st.get("breaker_started")
+        self.breaker_log = list(st.get("breaker_log", []))
+        self.stage_name = st.get("stage") or self.stage_name     # or the next checkpoint says "setup"
+        self.progress = int(st.get("progress") or 0)
         self.resume_notes = list(st.get("resume_notes", []))
         known = {"state_version", "mihenk_version", "driver", "phase", "stage", "progress", "elapsed_minutes", "head",
                  "args", "attempts", "stuck", "disputed", "validated", "level", "extra_bugs", "extra_meta",
                  "active_bug", "vote_log", "goal_checked", "worker_calls", "plan", "known_totals", "clean_rounds",
                  "breaker_round", "net_errors", "breaker_bugs", "breaker_stuck_streak", "breaker_started",
-                 "resume_notes"}
+                 "breaker_log", "resume_notes"}
         unknown = sorted(set(st) - known)
         if unknown:
             self.log(f"WARNING: state.json has fields this driver does not know (ignored): {unknown}")
@@ -2390,6 +2746,9 @@ class Run:
             self.deadline = self.t0 + m * 60 if m > 0 else float("inf")
         self.setup(resume=True)
         self.restore_state(st)
+        if diff := git(self.work, "diff", st["head"], "--", *self.cfg["editable"]).strip():
+            (self.dir / "interrupted.patch").write_text(diff + "\n")
+            self.interrupted = diff[:20000]
         git(self.work, "reset", "-q", "--hard", st["head"])
         left = self.clean_untracked()
         note = (f"resumed at minute {elapsed:.0f} from phase {st.get('phase')} ({st.get('stage')}), "
@@ -2400,7 +2759,9 @@ class Run:
                      + (f"(mihenk {old_v} -> {MIHENK_VERSION})" if old_v != MIHENK_VERSION
                         else f"(same version {MIHENK_VERSION})"))
         self.resume_notes.append(note)
-        self.log(note + (f"; removed {len(left)} scratch file(s)" if left else ""))
+        self.log(note + (f"; removed {len(left)} scratch file(s)" if left else "")
+                 + ("; the interrupted worker's change is in interrupted.patch and goes to the next worker"
+                    if self.interrupted else ""))
         if (self.plan.get("ambiguity") and not (self.work / ".mihenk" / "ambiguities.md").exists()
                 and st.get("phase") == "loop"):
             # a run started before the reader existed: its list still helps the breakers and the workers

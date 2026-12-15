@@ -9,7 +9,7 @@
 set -euo pipefail
 
 if [ $# -lt 1 ]; then
-  echo "Kullanim: bash $0 <https://XXXX.trycloudflare.com>"
+  echo "Usage: bash $0 <https://XXXX.trycloudflare.com>"
   exit 1
 fi
 
@@ -19,11 +19,11 @@ URL="${URL%/v1}"
 BASE_URL="${URL}/v1"
 CFG="$HOME/.config/opencode/opencode.jsonc"
 
-echo ">>> Saglik kontrolu: ${URL}/health"
+echo ">>> Health check: ${URL}/health"
 HEALTH="$(curl -fsS --max-time 15 "${URL}/health")"
 echo "$HEALTH"
 if ! echo "$HEALTH" | grep -qE '"loaded":\s*true'; then
-  echo "HATA: Sunucu henuz hazir degil (loaded != true)."
+  echo "ERROR: the server is not ready yet (loaded != true)."
   exit 1
 fi
 
@@ -51,10 +51,11 @@ colab = providers.setdefault("colab", {
 colab.setdefault("settings", {})["baseURL"] = base_url
 colab["settings"].setdefault("apiKey", "yok")
 cfg_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-print(f">>> Guncellendi: {cfg_path} -> {base_url}")
+print(f">>> Updated: {cfg_path} -> {base_url}")
 PY
 
 echo ""
-echo "Hazir. Herhangi bir projeyi Colab L4 ile calistirmak icin mihenk.json icinde:"
+echo "Ready. To run any project on the Colab L4, put this in its mihenk.json:"
 echo '  "model": "colab/qwen4", "model_parallel": "colab/qwen4", "parallel": 3, "context": 262144, "context_parallel": 262144'
-echo '  ("parallel": Colab hucresindeki SLOTS ile ayni olmali: 3 ya da 2)'
+echo '  ("parallel" must match SLOTS in the Colab cell: 3 or 2)'
+echo "A mihenk 4.2 run that is waiting for the server picks this address up by itself."

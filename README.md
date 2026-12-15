@@ -1,6 +1,6 @@
 # Mihenk
 
-*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 4.1 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
+*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 4.3 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
 
 A harness that tests the code a **local** LLM says is "done". A Python script runs the loop; each role runs as an [OpenCode](https://opencode.ai) agent against an OpenAI-compatible model server (local GPU or Google Colab NVIDIA A100). The first target is embedded C: power-fail-safe storage on NOR flash.
 
@@ -49,7 +49,7 @@ What makes a decision trustworthy here:
 | Distinguisher | `agents/mihenk-distinguisher.md` | Writes a probe whose output differs between the two solutions (after S*), or reduces a failing check to a short concrete scenario. |
 | Arbiter | `agents/mihenk-arbiter.md` | Decides which of two outputs the specification requires, in a blind copy without the solution. |
 | Worker | `agents/mihenk-worker.md` | Fixes one bug until a given command passes, then stops. |
-| Breaker | `agents/mihenk-breaker.md` | Read-only on the source. Writes tests that prove a violation, reports early. |
+| Breaker | `agents/mihenk-breaker.md` | Read-only on the source. Writes tests that prove a violation, reports early. A defect it reports in the shared harness goes to the tester. |
 | Architect | `agents/mihenk-architect.md` | Called only when a bug resists two fixes. Decides how the design must change. Works in a copy of the workspace; only its `design-change.md` comes back. Its time limit follows its thinking budget and is extended while it is still working without having written its file; if it is stopped anyway, the end of its output is passed on as a draft. |
 | Goal checker | `agents/mihenk-checker.md` | After the tests pass, checks that the change does what the task asked. |
 | Reporter | `agents/mihenk-reporter.md` | Writes the final report from the run's facts, in the task's language. |
@@ -92,8 +92,15 @@ Optional settings:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `parallel` | 2 | Requests the model server runs at once: `2` (for example a desktop GPU with 2 × 256K), `3` (Colab with 3 × 256K) or `"auto"` (asked from the server: llama.cpp `/props`, or a `slots`/`max_running` field in `/health`; 2 if it does not say). If the server reports fewer slots than asked, the run uses the server's number and logs a warning. With 2 slots the four first jobs (tester, modeler, two solvers) share two slots and the first phase takes longer; nothing else changes. |
-| `upstream_wait_minutes` | 20 | If the model server does not answer when a role is about to start (a Colab tunnel closed or changed its address), the run waits this long, then stops with a `resume` command instead of letting roles fail. |
+| `parallel` | 2 | Requests the model server runs at once: `2` (for example a desktop GPU with 2 × 256K), `3` (Colab with 3 × 256K) or `"auto"` (asked from the server: llama.cpp and Basalt `/props`, or a `slots`/`max_running` field in `/health`; 2 if it does not say). If the server reports fewer slots than asked, the run uses the server's number and logs a warning. With 2 slots the four first jobs (tester, modeler, two solvers) share two slots and the first phase takes longer; nothing else changes. |
+| `upstream_wait_minutes` | 20 | If the model server goes away (a Colab tunnel closed or changed its address), the run waits this long, then stops with a `resume` command. This also works while a role is running: the proxy holds its requests, its clock stops, and it continues in the same session. The address is read from `~/.config/opencode/opencode.jsonc` again, so after a tunnel change `bash colab/connect.sh <new address>` is enough; the run does not need a restart. |
+| `upstream_poll_seconds` | 30 | How often an absent model server is probed. |
+| `upstream_hold_seconds` | 240 | How long the proxy holds one request during an outage before OpenCode gets an error and retries. 0 turns holding off. |
+| `solvers` | from the profile | Number of solvers (0, 1 or 2). With fewer slots than first jobs (tester, modeler, solvers) one job waits for a slot; `1` saves that time but gives up the comparison of two solutions. |
+| `solver_recovery_minutes` | 30 | Time limit for a solver's second pass after its solution failed the basic test. A solution that still fails is dropped when the other one passes. |
+| `vote_max_minutes` | 120 | After this time the vote settles no further suspicious test checks; they stay in the gate. |
+| `breaker_focus` | true | Odd breaker rounds from the third on start from different sections of the specification (its `##`/`###` headings). Every round is also told what earlier rounds found. |
+| `breaker_rescue` | true | A breaker that was stopped at its limit, or reported a bug its test does not show, gets a follow-up of at most `breaker_rescue_minutes` (15) to turn its finding into a test. |
 | `breaker_audit` | true | Even breaker rounds audit the specification rule by rule instead of attacking the code: all roles share one model, so a shared misreading passes every own test. |
 | `role_models` | none | A model per role, for example `{"modeler": "other/model", "solver": "other/model"}`. With one model for every role the heavy profile's voters share its misreadings of the specification; the run log warns about it. |
 | `perf_budget` | none | Seconds a test may take: one number for every test, or `{"tester": 30, "breaker_*": 20}` by test name. A slower test is a failure `perf:<test>` that a worker fixes like any other. |
@@ -193,7 +200,7 @@ Add a `colab` provider pointing to the `https://<tunnel>.trycloudflare.com/v1` a
 
 ## Tests of the driver
 
-`tests/test_driver.py` checks the driver's decisions with fake roles without a model or compiler: crash scoring, parallel slot isolation and gate abort, tester proof gate, solver ranking, regression rejection, scratch-file exclusion, excluded-rule scoring, blind copies for referees and arbiter, probe verification, proxy chunked/path forwarding, the architect's isolated copy and draft, budget-based time limits and extensions, workspace cleanup, killing a timed-out test's process group, checkpoint and resume, the reader phase, time budgets, the breaker cut-off, waiting for an unreachable model server, stopping on a signal, the specification-audit rounds and 2- and 3-slot operation.
+`tests/test_driver.py` checks the driver's decisions with fake roles without a model or compiler: crash scoring, parallel slot isolation and gate abort, tester proof gate, solver ranking, regression rejection, scratch-file exclusion, excluded-rule scoring, blind copies for referees and arbiter, probe verification, proxy chunked/path forwarding, the architect's isolated copy and draft, budget-based time limits and extensions, workspace cleanup, killing a timed-out test's process group, checkpoint and resume, the reader phase, time budgets, the breaker cut-off, waiting for an unreachable model server, stopping on a signal, the specification-audit rounds 2- and 3-slot operation, holding requests during an outage, the address change, network retries, breaker sections and follow-ups, faults that never fire and harness repairs.
 
 ```bash
 python3 -m unittest discover -s tests -v

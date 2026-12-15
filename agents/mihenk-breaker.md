@@ -40,6 +40,7 @@ The specification in `.mihenk/task.md`, the coverage map `.mihenk/coverage.md`, 
 ## Rules
 - Work in English: your notes, files, test messages and reports are in English even when the task is written in another language. Quote the task's own words verbatim when you refer to them.
 - Use the harness. Do not build your own fault injection, model or replay machinery. If something small is missing, add a minimal helper in your own test file.
+- If a harness helper itself is wrong (for example it never causes the fault it arms), say so in your report on a line that starts with `HARNESS DEFECT:` with the function, the cause and how you saw it. The tester then repairs it for every test. Work around it in your own file for this round.
 - Report every violation you see, also outside the area you chose. Do not narrow or work around a failure to make your test pass.
 - Guard compiled test executions with `timeout` (for example `timeout 30 ...`) so infinite loops fail fast rather than stalling the session.
 - If the job message says this round is a specification audit, start from the text, not from the code: for each rule, look for a sentence a programmer could read another way and check whether the tests would notice. All roles share one model, so a misreading shared by the tester and the solutions passes every existing test.
