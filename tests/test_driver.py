@@ -1652,7 +1652,7 @@ class Version4Tests(unittest.TestCase):
             self.assertNotIn("one model", (r.dir / "log.txt").read_text())
             self.assertEqual(mihenk.MIHENK_VERSION, "4.6")
             root = Path(mihenk.__file__).parent
-            self.assertIn("Version 4.5", (root / "README.md").read_text())
+            self.assertIn("Version 4.6", (root / "README.md").read_text())
             self.assertNotIn("65536", (root / "colab" / "connect.sh").read_text())
             self.assertIn("Save the first version", (root / "agents" / "mihenk-modeler.md").read_text())
 
@@ -2516,6 +2516,45 @@ class Version45Tests(unittest.TestCase):
             self.assertEqual(r.choose(dirs), "b")
             self.assertEqual(r.call.calls, [])
 
+    def test_short_time_skips_the_jury_and_says_so(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            dirs = self._pair_dirs(r, "# A\n", "# B\n")
+            r.call = Fake(r, {})
+            r.deadline = mihenk.time.time() + 15 * 60
+            self.assertEqual(r.choose(dirs), "a")
+            self.assertEqual(r.call.calls, [])
+            log = (r.dir / "log.txt").read_text()
+            self.assertIn("no jury, only", log)
+            self.assertNotIn("do not agree", log)
+
+    def test_tie_without_findings_ends_the_choice(self):
+        for minutes, findings, text in ((100, "", "neither juror reports a defect"),
+                                        (30, "X: R1 - a - b instead of c\n", "no improvement round")):
+            with tempfile.TemporaryDirectory() as tmp:
+                r = self._cross(tmp)
+                dirs = self._pair_dirs(r, "# A\n", "# B\n")
+                roles = []
+
+                def call(role, workdir, *a, **k):
+                    roles.append(role)
+                    (workdir / "findings.md").write_text(findings)
+                    return "TIE"
+                r.call = call
+                r.deadline = mihenk.time.time() + minutes * 60
+                self.assertEqual(r.choose(dirs), "a")
+                self.assertEqual(roles, ["juror", "juror"])
+                self.assertIn(text, (r.dir / "log.txt").read_text())
+
+    def test_cross_attack_has_its_own_time_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            dirs = self._pair_dirs(r, "# A\n", "# B\n")
+            limits = []
+            r.call = lambda role, *a, limit=None, **k: (limits.append((role, limit)), "")[1]
+            r.cross_break(dirs)
+            self.assertEqual(limits, [("breaker", 20.0)] * 2)
+
     def test_jury_agrees_on_a_solution_whatever_its_label(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = self._cross(tmp)
@@ -2524,9 +2563,11 @@ class Version45Tests(unittest.TestCase):
             def call(role, workdir, message, title, **k):
                 self.assertEqual(role, "juror")
                 self.assertFalse((workdir / "sol.sh").exists())
+                (workdir / "findings.md").write_text("X: no defects found. Rules 2-6 hold\nY: No known bugs\n")
                 return "X" if "# B" in (workdir / "X" / "sol.sh").read_text() else "Y"
             r.call = call
             self.assertEqual(r.choose(dirs), "b")
+            self.assertIn("findings a: 0, b: 0", (r.dir / "log.txt").read_text())
 
     def test_each_for_itself_leads_to_improvement_and_a_new_vote(self):
         with tempfile.TemporaryDirectory() as tmp:

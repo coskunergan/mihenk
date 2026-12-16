@@ -891,7 +891,8 @@ class Run:
                         done_count[0] += 1
                         c = done_count[0]
                     if self.stage_name == "build-and-test":
-                        self.set_stage("build-and-test", 10 + int(35 * c / total_jobs), f"{c}/{total_jobs} jobs done")
+                        self.set_stage("build-and-test", max(self.progress, 10 + int(35 * c / total_jobs)),
+                                       f"{c}/{total_jobs} jobs done")
                 except BaseException as e:   # SystemExit included: a gate in a parallel job must stop the run
                     errors.append(e)
                     self.aborting = True     # the other slot stops too instead of running for up to 45 minutes
@@ -1872,7 +1873,8 @@ class Run:
             f = str(parent / f"breaker_x{n}{suffix}")
             box = files[n] = (f, self.impl_dir(f"attack {n}", dirs[n]))
             jobs.append((self.call, {
-                "role": "breaker", "workdir": box[1], "title": f"breaker on solution {n}", **self.seat("breaker", seat),
+                "role": "breaker", "workdir": box[1], "title": f"breaker on solution {n}",
+                "limit": float(self.cfg.get("cross_break_minutes", 20)), **self.seat("breaker", seat),
                 "message": f"Find a violation the current tests miss. Name your test file `{f}`.\n"
                            f"Use the harness `{self.cfg['harness_file']}` and the coverage map `.mihenk/coverage.md`.\n"
                            f"It is built and run with: {self.test_cmd(f)}"}))
@@ -1913,14 +1915,21 @@ class Run:
             if ranks["a"][0] != ranks["b"][0]:
                 self.log(f"solution {best} chosen by the tests ({ranks['a'][0]} and {ranks['b'][0]} failing rules)")
                 return best
-            if self.minutes_left() < 40:
-                break
+            if self.minutes_left() < 20:     # a jury took 3.4 minutes with both model swaps (run 20261216)
+                self.log(f"equal in the tests; no jury, only {self.minutes_left():.0f} minutes left: solution {best} kept")
+                return best
             votes, findings = self.jury(dirs, n)
             if votes[0] == votes[1] and votes[0] in dirs:
                 self.log(f"solution {votes[0]} chosen by both models")
                 return votes[0]
-            if n == rounds or not self.improve(dirs, findings):
+            if n == rounds:
                 break
+            if self.minutes_left() < 40:
+                self.log(f"no improvement round, only {self.minutes_left():.0f} minutes left")
+                break
+            if not self.improve(dirs, findings):
+                self.log(f"neither juror reports a defect; solution {best} kept")
+                return best
         self.log(f"the two models do not agree on a solution; {best} chosen by its test result")
         return best
 
@@ -1948,7 +1957,7 @@ class Run:
             f = box / "findings.md"
             for label, text in re.findall(r"^[^\w\n]*([XY]):[ \t]*(\S.*)$", f.read_text(errors="replace") if f.exists()
                                           else "", re.M):
-                if not re.match(r"(none|no finding|nothing|n/a)\b", text, re.I):
+                if not re.match(r"(none|no (\w+ )?(finding|defect|bug|issue|problem|violation)s?|nothing|n/a)\b", text, re.I):
                     findings[names[label]].append(text.strip())
             shutil.rmtree(box, ignore_errors=True)
         self.note_pair("juror", f"choice {n + 1}", [v or "TIE" for v in votes])
