@@ -4,7 +4,8 @@
 #
 # Colab'daki qwen4_basalt_l4.ipynb (Hucre 2) ciktisindaki trycloudflare.com adresini
 # ~/.config/opencode/opencode.jsonc dosyasindaki "colab" saglayicisina yazar ve
-# /health uzerinden baglantiyi dogrular.
+# /health uzerinden baglantiyi dogrular. Sunucunun /v1/models listesindeki butun modeller (ornegin
+# qwen4 ve inkling) saglayiciya eklenir; daha once yazilmis model ayarlarina dokunulmaz.
 
 set -euo pipefail
 
@@ -22,12 +23,15 @@ CFG="$HOME/.config/opencode/opencode.jsonc"
 echo ">>> Health check: ${URL}/health"
 HEALTH="$(curl -fsS --max-time 15 "${URL}/health")"
 echo "$HEALTH"
-if ! echo "$HEALTH" | grep -qE '"loaded":\s*true'; then
+MODELS="$(curl -fsS --max-time 15 "${BASE_URL}/models" || echo '{}')"
+COUNT="$(echo "$MODELS" | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("data") or []))' || echo 0)"
+# with several models the server loads one only when it is asked for, so "loaded" may be false on a ready server
+if [ "$COUNT" -lt 2 ] && ! echo "$HEALTH" | grep -qE '"loaded":\s*true'; then
   echo "ERROR: the server is not ready yet (loaded != true)."
   exit 1
 fi
 
-python3 - "$CFG" "$BASE_URL" <<'PY'
+python3 - "$CFG" "$BASE_URL" "$MODELS" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -50,6 +54,12 @@ colab = providers.setdefault("colab", {
 })
 colab.setdefault("settings", {})["baseURL"] = base_url
 colab["settings"].setdefault("apiKey", "yok")
+for row in json.loads(sys.argv[3]).get("data") or []:
+    name = row.get("id")
+    if name and name not in colab.setdefault("models", {}):
+        colab["models"][name] = {"name": f"Colab L4 · Basalt-RTX40 · {name}",
+                                 "limit": {"context": 262144, "output": 32768}}
+        print(f">>> Model added: colab/{name}")
 cfg_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 print(f">>> Updated: {cfg_path} -> {base_url}")
 PY
@@ -58,4 +68,7 @@ echo ""
 echo "Ready. To run any project on the Colab L4, put this in its mihenk.json:"
 echo '  "model": "colab/qwen4", "model_parallel": "colab/qwen4", "parallel": 3, "context": 262144, "context_parallel": 262144'
 echo '  ("parallel" must match SLOTS in the Colab cell: 3 or 2)'
+if [ "$COUNT" -gt 1 ]; then
+  echo '  Two models: add "second_model": "colab/inkling" and run with --profile hybrid'
+fi
 echo "A mihenk 4.2 run that is waiting for the server picks this address up by itself."

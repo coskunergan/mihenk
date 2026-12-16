@@ -637,7 +637,7 @@ class VerdictTests(unittest.TestCase):
                 shutil.copytree(r.work, d)
                 (d / "sol.sh").write_text(line + "\n")
             for pair, want in ((["A", "B"], "undecided"), (["", ""], "undecided"), (["B", ""], "undecided")):
-                it = iter(pair)
+                it = iter([v for v in pair for _ in range(1 if v else 2)])      # no verdict: asked once more
 
                 def call(role, workdir, message, title, level=None, slot=0):
                     if role == "distinguisher":
@@ -1650,9 +1650,9 @@ class Version4Tests(unittest.TestCase):
             (r.dir / "log.txt").write_text("")
             r.warn_single_model()
             self.assertNotIn("one model", (r.dir / "log.txt").read_text())
-            self.assertEqual(mihenk.MIHENK_VERSION, "4.3")
+            self.assertEqual(mihenk.MIHENK_VERSION, "4.6")
             root = Path(mihenk.__file__).parent
-            self.assertIn("Version 4.3", (root / "README.md").read_text())
+            self.assertIn("Version 4.5", (root / "README.md").read_text())
             self.assertNotIn("65536", (root / "colab" / "connect.sh").read_text())
             self.assertIn("Save the first version", (root / "agents" / "mihenk-modeler.md").read_text())
 
@@ -1697,6 +1697,7 @@ class Version41Tests(unittest.TestCase):
             r = make_run(tmp)
             p = mihenk.subprocess.Popen(["sh", "-c", "sleep 30 & sleep 30"], start_new_session=True)
             r.running[0] = p
+            (r.dir / "state.json").write_text("{}")
             with self.assertRaises(SystemExit) as cm:
                 r.stop_on_signal(15, None)
             self.assertIn("resume", str(cm.exception.code))
@@ -2146,6 +2147,494 @@ class Version43Tests(unittest.TestCase):
                 self.assertEqual((r.work / "harness_mihenk.sh").read_text(), repaired if kept else "V=1\n")
                 self.assertEqual(found, kept)
                 self.assertEqual(r.breaker_bugs, {"tester:R3"} if kept else set())
+
+
+FAKE_OPENCODE = r'''#!/usr/bin/env python3
+"""Stands in for OpenCode: one real chat request through the proxy, then what the role would write."""
+import json, os, pathlib, re, sys, urllib.request
+a = sys.argv
+role, model = a[a.index("--agent") + 1].replace("mihenk-", ""), a[a.index("-m") + 1].split("#")[0]
+title, msg = a[a.index("--title") + 1], a[-1]
+cfg = json.loads((pathlib.Path(os.environ["HOME"]) / ".config/opencode/opencode.jsonc").read_text())
+base = cfg["providers"]["srv"]["settings"]["baseURL"]
+req = urllib.request.Request(base + "/chat/completions", method="POST", headers={"Content-Type": "application/json"},
+                             data=json.dumps({"model": model.partition("/")[2], "role": role, "title": title}).encode())
+urllib.request.urlopen(req, timeout=30).read()
+w = lambda f, t: (pathlib.Path(f).parent.mkdir(exist_ok=True), pathlib.Path(f).write_text(t))
+GOOD = "case $1 in r1) echo one;; r2) echo two;; r3) echo three;; esac\n"
+if role == "assessor":
+    print("LEVEL: 2")
+elif role == "tester" and "Write the test into" in msg:
+    f, h, m = re.findall(r"`([^`]+)`", msg)[:3]
+    w(m, GOOD)
+    w(h, "# harness\n")
+    w(f, """n=0
+for x in "r1 one" "r2 two" "r3 three"; do set -- "$1" $x
+[ "$(sh $1 $2)" = "$3" ] && n=$((n+1)) || { echo "FAILED: $(echo $2 | tr r R) line=1 expected=$3"; bad=1; }
+set -- "$1"; done; echo "PASSED $n/3"; [ -z "$bad" ]\n""")
+elif role == "modeler":
+    w("model2_mihenk.sh", GOOD)
+elif role == "solver":
+    w("sol.sh", "case $1 in r3) echo three;; *) echo wrong;; esac\n")
+elif role == "distinguisher":
+    rule = re.search(r"FAILED: R(\d)", msg)
+    w("probe_mihenk.sh", f"echo CHECK: $(sh $1 r{rule.group(1) if rule else 1})\n")
+elif role == "arbiter":
+    print("NEITHER" if "solver" in title else "A" if "A: CHECK: one" in msg or "A: CHECK: two" in msg else "B")
+elif role == "worker":
+    w("sol.sh", GOOD)
+elif role == "breaker" and "breaker_x" in msg:
+    w(re.search(r"breaker_x\w+\.sh", msg).group(0), "[ \"$(sh $1 r2)\" = two ] && echo PASSED 1/1 || { echo 'FAILED: R2 x'; echo PASSED 0/1; exit 1; }\n")
+elif role == "referee":
+    print("TEST_RIGHT")
+elif role == "juror":
+    w("findings.md", "X: r1 - sh sol.sh r1 - prints wrong instead of one\nY: none\n")
+    print("TIE")
+elif role == "checker":
+    print("DONE")
+else:
+    print("nothing found")
+'''
+
+
+class SwapServer:
+    """A model server like Basalt with two models: it holds one at a time and counts what a run makes it do."""
+
+    def __init__(self, slots):
+        import http.server
+        import threading
+        import time
+        me = self
+        self.slots, self.loaded, self.swaps, self.active, self.peak = slots, None, 0, 0, {}
+        self.by_role, self.implicit, self.mixed, self.lock = {}, 0, 0, threading.Lock()
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def answer(self, body, code=200):
+                data = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if self.path == "/metrics":
+                    return self.answer({"engine": {"batch_slots": me.slots.get(me.loaded)}})
+                self.answer({"status": "ok"}, 200 if self.path == "/health" else 404)
+
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                m = req["model"]
+                with me.lock:
+                    if m != me.loaded:
+                        me.swaps += me.loaded is not None
+                        me.implicit += self.path != "/v1/load"
+                        me.mixed += me.active > 0
+                        me.loaded = m
+                    if self.path == "/v1/load":
+                        return self.answer({"status": "loaded"})
+                    me.active += 1
+                    me.peak[m] = max(me.peak.get(m, 0), me.active)
+                    me.by_role.setdefault(req["role"], []).append(m)
+                time.sleep(0.15)
+                with me.lock:
+                    me.active -= 1
+                self.answer({"usage": {"prompt_tokens": 9, "completion_tokens": 5}})
+
+            def log_message(self, *a):
+                pass
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}/v1"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+
+class Version45Tests(unittest.TestCase):
+    """Two models on one server, judge pairs of two models, and the test-defect path."""
+
+    def test_hybrid_run_from_start_to_end(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = SwapServer({"q": 3, "i": 2})
+            home = Path(tmp) / "userhome"
+            (home / ".config" / "opencode").mkdir(parents=True)
+            (home / ".config" / "opencode" / "opencode.jsonc").write_text(json.dumps(
+                {"providers": {"srv": {"settings": {"baseURL": srv.url}, "models": {"q": {}}}}}, indent=1))
+            (Path(tmp) / "bin").mkdir()
+            oc = Path(tmp) / "bin" / "opencode"
+            oc.write_text(FAKE_OPENCODE)
+            oc.chmod(0o755)
+            old = {k: os.environ[k] for k in ("HOME", "PATH")}
+            os.environ.update(HOME=str(home), PATH=f"{oc.parent}:{old['PATH']}")
+            try:
+                proj = make_run(tmp).project
+                cfg = json.loads((proj / "mihenk.json").read_text())
+                cfg.update(model="srv/q", model_parallel="srv/q", second_model="srv/i", parallel=3)
+                (proj / "mihenk.json").write_text(json.dumps(cfg))
+                r = mihenk.Run(types.SimpleNamespace(
+                    project=str(proj), config=None, run_dir=str(Path(tmp) / "hrun"), minutes=0, sandbox=False,
+                    score_cmd=None, no_budget=False, no_cache=True, profile="hybrid", question=None))
+                r.main()
+            finally:
+                os.environ.update(old)
+                srv.srv.shutdown()
+                srv.srv.server_close()
+            log = (r.dir / "log.txt").read_text()
+            self.assertIn("open failures 0, stuck []", log)
+            self.assertEqual(srv.mixed, 0, "the model must never change while a request runs")
+            self.assertEqual(srv.implicit, 0, "every model is loaded before a role starts")
+            self.assertEqual(srv.by_role["arbiter"].count("q"), srv.by_role["arbiter"].count("i"))
+            self.assertEqual(set(srv.by_role["checker"]), {"i"})
+            self.assertNotIn("modeler", srv.by_role, "the second tester's model takes its place")
+            for role in ("tester", "solver", "breaker", "juror", "referee"):
+                self.assertEqual(set(srv.by_role[role]), {"q", "i"}, role)
+            for role in ("worker", "distinguisher", "reporter"):
+                self.assertEqual(set(srv.by_role[role]), {"q"}, role)
+            for text in ("second test on its own model: exit 0", "solution a: the test of the other model fails on a: 1 rule(s), b: 1",
+                         "jury: tie / tie", "the two models do not agree on a solution"):
+                self.assertIn(text, log)
+            self.assertEqual(len(srv.by_role["juror"]), 6, "two jurors, first choice and two improvement rounds")
+            self.assertTrue((r.work / "breaker_cross.sh").exists() and (r.work / "harness_mihenk_cross.sh").exists())
+            self.assertLessEqual(srv.peak["i"], 2, "the second model has two slots")
+            self.assertEqual(srv.peak["q"], 3)
+            # two votes and the cross-check: the judges' questions are asked together, then back to the first model
+            self.assertEqual(r.swaps, srv.swaps)
+            self.assertLessEqual(srv.swaps, 24)
+            self.assertIn("4 suspicious rule(s)", log)
+            self.assertIn("already fixed by an earlier change", log)
+            self.assertEqual(len(srv.by_role["worker"]), 1, "one fix repaired both rules and the probe's finding")
+            self.assertGreaterEqual(len(r.pair_log), 2)
+            self.assertIn("model srv/i:", log)
+            self.assertIn(f"model swaps: {r.swaps}", log)
+            st = json.loads((r.dir / "state.json").read_text())
+            self.assertEqual(st["swaps"], r.swaps)
+
+    def _two(self, tmp, **kw):
+        return make_run(tmp, "hybrid", model="s/q", model_parallel="s/q",
+                        role_models={"arbiter": ["s/q", "s/i"], "referee": ["s/q", "s/i"]}, **kw)
+
+    def test_jobs_are_grouped_by_model_and_results_keep_their_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._two(tmp)
+            r.model_slots = {"s/i": 1, "s/q": 2}
+            r.loaded = "s/i"
+            seen = []
+
+            def arbitrate(slot, n, seat):
+                seen.append((r.loaded, seat))
+                return n
+            out = r.parallel([(arbitrate, {"n": n, "seat": n % 2}) for n in range(6)])
+            self.assertEqual(out, list(range(6)))
+            self.assertEqual([s for _, s in seen], [1, 1, 1, 0, 0, 0], "the loaded model's jobs run first")
+            self.assertEqual(r.swaps, 1)
+            self.assertTrue(all(m == ("s/i" if seat else "s/q") for m, seat in seen))
+
+    def test_one_model_or_another_server_never_swaps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, model="s/q#low", model_parallel="s/q-par#low", role_models={"modeler": "other/x"})
+            for m in ("s/q#low", "s/q-par", "other/x"):
+                self.assertIsNone(r.swappable(m))
+            r.upstream_url = "http://127.0.0.1:9/v1"     # nobody answers there: a load would hang
+            r.switch_model("s/q")
+            self.assertEqual(r.swaps, 0)
+
+    def test_load_is_asked_again_when_the_tunnel_cuts_the_answer_off(self):
+        import http.server
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._two(tmp, swap_poll_seconds=0.01)
+            answers, asked = [524, 409, 200, 404], []
+
+            class H(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"slots": 2}')
+
+                def do_POST(self):
+                    asked.append(json.loads(self.rfile.read(int(self.headers["Content-Length"])))["model"])
+                    self.send_response(answers[len(asked) - 1])
+                    self.end_headers()
+
+                def log_message(self, *a):
+                    pass
+            srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                r.upstream_url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+                r.switch_model("s/i")
+                self.assertEqual(asked, ["i"] * 3)
+                self.assertEqual((r.loaded, r.model_slots, r.swaps), ("s/i", {"s/i": 2}, 0))
+                self.assertNotIn("WARNING", (r.dir / "log.txt").read_text())
+                r.switch_model("s/q")                    # a server without the route: it swaps on the first request
+                self.assertEqual(asked[3:], ["q"])
+                self.assertIn("the first request loads it", (r.dir / "log.txt").read_text())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_hybrid_needs_two_models(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, "hybrid")
+            r.forced_profile = "hybrid"
+            with self.assertRaises(SystemExit) as e:
+                r.phase_plan()
+            self.assertIn("second_model", str(e.exception))
+
+    def test_cache_key_follows_the_model_of_the_role(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, model="s/q", model_parallel="s/q-par")
+            plain = r.role_key("mihenk-modeler.md", "m")
+            tester = r.tester_key("m")
+            r.cfg["role_models"] = {"modeler": "s/i"}
+            self.assertNotEqual(plain, r.role_key("mihenk-modeler.md", "m"))
+            self.assertEqual(tester, r.tester_key("m"))
+
+    def test_disagreeing_models_are_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._two(tmp)
+            r.call = lambda role, workdir, message, title, seat=0, **k: "TEST_WRONG" if seat else "TEST_RIGHT"
+            self.assertEqual(r.judge("tester:R1", "x", "test_mihenk.sh")[0], "split")
+            self.assertEqual(r.pair_log, [{"role": "referee", "what": "tester:R1", "q": "TEST_RIGHT", "i": "TEST_WRONG"}])
+            self.assertIn("the two models disagree on tester:R1", (r.dir / "log.txt").read_text())
+
+    # ---------- test defect ----------
+    GOOD_TEST = "n=0; for i in 1 2 3 4; do n=$((n+1)); done; sh $1; echo PASSED $n/4\n"
+
+    def _defect_run(self, tmp, referee="TEST_WRONG", repaired=None):
+        """The test fails whatever the solution does; the worker names the defect in the test."""
+        r = make_run(tmp)
+        bad = "[ -f model_flag ] || { echo 'FAILED: R6 line=3'; echo PASSED 3/4; exit 1; }; echo PASSED 4/4\n"
+        (r.work / "test_mihenk.sh").write_text(bad)
+        mihenk.git(r.work, "add", "-A")
+        mihenk.git(r.work, "commit", "-qm", "test")
+        (r.dir / "private").mkdir()
+        (r.dir / "private" / "model_mihenk.sh").write_text("# model\n")
+        r.validated.add("tester:R6")               # the vote judged it right
+        r.model_check = lambda: (r.known_totals.__setitem__("tester", getattr(r, "checks", 4)), (True, ""))[1]
+
+        def repair(w, msg):
+            r.checks = 4 if repaired is None else repaired
+            (w / "test_mihenk.sh").write_text(self.GOOD_TEST)
+        r.call = Fake(r, {"tester": repair, "referee_out": referee,
+                          "worker_out": "TEST DEFECT: test_mihenk.sh:3 — the model is not reset"})
+        return r
+
+    def _fix(self, r):
+        key, text = r.score(r.work)[2][0]
+        self.assertEqual(key, "tester:R6")
+        r.attempts[key] = 0
+        r.fix(key, text, "- tests")
+
+    def test_reported_test_defect_is_judged_again_and_repaired(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._defect_run(tmp)
+            self._fix(r)
+            self.assertEqual(r.call.calls.count("referee"), 2)
+            self.assertEqual(r.call.calls.count("tester"), 1)
+            self.assertEqual(r.score(r.work)[2], [], "the repaired test passes")
+            self.assertNotIn("tester:R6", r.attempts)
+            self.assertEqual(r.disputed, set())
+            judge = next(s for s in r.call.seen if s["role"] == "referee")
+            self.assertIn("This is a claim, not a fact", judge["message"])
+
+    def test_weaker_repair_is_undone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._defect_run(tmp, repaired=1)
+            self._fix(r)
+            self.assertIn("makes the test weaker (it runs 1 checks instead of 4)", (r.dir / "log.txt").read_text())
+            self.assertIn("model_flag", (r.work / "test_mihenk.sh").read_text(), "the old test is back")
+            self.assertEqual(r.disputed, {"tester:R6"})
+
+    def test_rejected_defect_keeps_the_check_and_is_asked_once(self):
+        for verdict in ("TEST_RIGHT", "nothing"):
+            with tempfile.TemporaryDirectory() as tmp:
+                r = self._defect_run(tmp, referee=verdict)
+                self._fix(r)
+                self._fix(r)
+                self.assertEqual(r.call.calls.count("referee"), 2 if verdict == "TEST_RIGHT" else 4,
+                                 "one pair for two reports; a referee without a verdict is asked once more")
+                self.assertEqual(r.call.calls.count("tester"), 0)
+                self.assertEqual(r.disputed, set())
+                self.assertIn("tester:R6", r.attempts)
+
+    def test_check_that_still_fails_after_its_repair_gets_new_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._defect_run(tmp)
+            good = r.call
+
+            def call(role, workdir, message, title, **k):
+                if role == "tester":
+                    r.checks = 4
+                    (r.work / "test_mihenk.sh").write_text(
+                        "[ -f model_flag ] || { echo 'FAILED: R6 line=9'; echo PASSED 3/4; exit 1; }; echo PASSED 4/4\n")
+                    return ""
+                return good(role, workdir, message, title, **k)
+            r.call = call
+            key, text = r.score(r.work)[2][0]
+            r.attempts[key] = 3
+            r.fix(key, text, "- tests")
+            self.assertEqual(r.attempts[key], 0)
+            self.assertNotIn(key, r.stuck)
+
+    def test_judge_without_a_verdict_is_asked_once_more(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._two(tmp)
+            asked = []
+
+            def call(role, workdir, message, title, seat=0, **k):
+                asked.append((seat, "without a verdict" in message))
+                return "I am not finished" if seat and len([a for a in asked if a[0]]) == 1 else "TEST_RIGHT"
+            r.call = call
+            self.assertEqual(r.judge("tester:R1", "x", "test_mihenk.sh")[0], "right")
+            self.assertEqual(sorted(asked), [(0, False), (1, False), (1, True)], "the same model is asked again")
+            r.call = lambda *a, **k: "no word"
+            r.last_call_failed = False
+            self.assertEqual(r.goal_verdict()[0], "NONE")
+            self.assertFalse(r.goal_check())
+            self.assertFalse(r.goal_checked, "no answer is not an approval")
+
+    # ---------- cross review (4.6) ----------
+    def _pair_dirs(self, r, a, b, test="echo PASSED 1/1\n"):
+        (r.work / "test_mihenk.sh").write_text(test)
+        mihenk.git(r.work, "add", "-A")
+        mihenk.git(r.work, "commit", "-qm", "t")
+        r.prepare_solvers()
+        dirs = {n: r.dir / f"sol_{n}" for n in "ab"}
+        for n, t in (("a", a), ("b", b)):
+            (dirs[n] / "sol.sh").write_text(t)
+        return dirs
+
+    def _cross(self, tmp):
+        return make_run(tmp, "hybrid", model="s/q", model_parallel="s/q", role_models={
+            k: ["s/q", "s/i"] for k in ("arbiter", "referee", "juror", "solver", "breaker", "tester", "worker")})
+
+    def test_tests_decide_before_the_jury(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            t = "grep -q good $1 && echo PASSED 1/1 || { echo 'FAILED: R1 x'; echo PASSED 0/1; exit 1; }\n"
+            dirs = self._pair_dirs(r, "# bad\n", "# good\n", t)
+            r.call = Fake(r, {})
+            self.assertEqual(r.choose(dirs), "b")
+            self.assertEqual(r.call.calls, [])
+
+    def test_jury_agrees_on_a_solution_whatever_its_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            dirs = self._pair_dirs(r, "# A\n", "# B\n")
+
+            def call(role, workdir, message, title, **k):
+                self.assertEqual(role, "juror")
+                self.assertFalse((workdir / "sol.sh").exists())
+                return "X" if "# B" in (workdir / "X" / "sol.sh").read_text() else "Y"
+            r.call = call
+            self.assertEqual(r.choose(dirs), "b")
+
+    def test_each_for_itself_leads_to_improvement_and_a_new_vote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            t = "grep -q broken $1 && { echo 'FAILED: R1 x'; echo PASSED 0/1; exit 1; }; echo PASSED 1/1\n"
+            dirs = self._pair_dirs(r, "# A\n", "# B\n", t)
+            log = []
+
+            def call(role, workdir, message, title, seat=0, **k):
+                log.append((role, seat))
+                if role == "juror":
+                    x = {n: (workdir / n / "sol.sh").read_text() for n in "XY"}
+                    mine = next(n for n in "XY" if ("# A" if seat == 0 else "# B") in x[n])
+                    better = [n for n in "XY" if "improved" in x[n]]
+                    (workdir / "findings.md").write_text("".join(f"{n}: R2 - seq - a instead of b\n" for n in "XY"))
+                    return better[0] if better else mine
+                self.assertIn("R2 - seq", message)
+                f = Path(workdir) / "sol.sh"
+                f.write_text("# broken\n" if seat == 0 else f.read_text() + "# improved\n")
+                return ""
+            r.call = call
+            self.assertEqual(r.choose(dirs), "b")
+            self.assertEqual((dirs["a"] / "sol.sh").read_text(), "# A\n", "a change that breaks a test is undone")
+            self.assertEqual(sorted(x for x in log if x[0] == "solver"), [("solver", 0), ("solver", 1)])
+            self.assertEqual(len([x for x in log if x[0] == "juror"]), 4)
+
+    def test_second_test_is_voted_on_and_loses_only_the_wrong_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            dirs = self._pair_dirs(r, "# s\n", "# s\n")
+            priv = r.dir / "private"
+            priv.mkdir()
+            (priv / "model_mihenk.sh").write_text("# s\n")
+            (priv / "model2_mihenk.sh").write_text("# own\n")
+            (priv / "breaker_cross.sh").write_text(
+                "echo ok; grep -q own $1 && echo PASSED 2/2 && exit 0; echo 'FAILED: R9 line=1'; echo PASSED 1/2; exit 1\n")
+            r.install_cross_test()
+            for d in dirs.values():
+                r.copy_tests_to(d)
+                self.assertTrue((d / "breaker_cross.sh").exists())
+            r.settle_probe = lambda key, text, model_dir, other_dir, **k: (
+                self.assertIn("own", (model_dir / "sol.sh").read_text()), ("box", "p", 0, "x", "y", {}))[1]
+            r.arbitrate_all = lambda qs: [[("B", ""), ("B", "")] for _ in qs]
+            r.settle_verdict = lambda f, p, k: ("wrong", "")
+            r.call = Fake(r, {})
+            r.vote()
+            self.assertEqual(r.disputed, {"breaker_cross:R9"})
+            self.assertEqual(r.call.calls, [], "the first tester does not repair the second test")
+            self.assertEqual(r.score(dirs["a"])[2], [])
+            r.disputed.clear()
+            r.validated.clear()
+            r.judge = lambda *a: ("wrong", "")
+            self.assertFalse(r.validate("breaker_cross:R9", "x"))
+            self.assertTrue((r.work / "breaker_cross.sh").exists())
+
+    def test_attempt_after_the_architect_goes_to_the_other_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            (r.work / "test_mihenk.sh").write_text("echo 'FAILED: R1 x'; echo PASSED 0/1; exit 1\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "t")
+            seats = []
+            r.run_architect = lambda *a: ""
+            r.call = lambda role, *a, seat=0, **k: (seats.append(seat) if role == "worker" else None, "")[1]
+            r.last_call_failed = False
+            for _ in range(4):
+                r.fix("tester:R1", "x", "- t")
+            self.assertEqual(seats, [0, 0, 1, 0])
+
+    def test_signal_starts_no_role_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            with self.assertRaises(SystemExit) as e:
+                r.stop_on_signal(15, None)
+            self.assertIn("no checkpoint yet", str(e.exception))
+            with self.assertRaises(SystemExit):
+                r.call("worker", r.work, "x", "x")
+
+    def test_roles_may_read_the_files_their_job_names(self):
+        for role in ("tester", "breaker", "modeler"):
+            text = (Path(mihenk.__file__).parent / "agents" / f"mihenk-{role}.md").read_text()
+            rules = [(b, c) for b, c in __import__("re").findall(
+                r'action: read\n    resource: "([^"]+)"\n    effect: (\w+)', text)]
+            self.assertGreater(rules.index((".mihenk/ambiguities.md", "allow")), rules.index((".mihenk/**", "deny")), role)
+
+    def test_defect_marker_needs_a_claim(self):
+        for text, hit in (("TEST DEFECT: t.c:9 — x", True), ("- **TEST DEFECT:** t.c:9", True),
+                          ("TEST DEFECT: none", False), ("No `TEST DEFECT:`.", False), ("a TEST DEFECT: t.c", False)):
+            self.assertEqual(bool(mihenk.TEST_DEFECT.search(text)), hit, text)
+
+    def test_messages_say_what_is_true(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.level["k"] = 1
+            r.raise_level("k")                                      # 2 + 1 = 3 is the worker's highest level already
+            self.assertNotIn("raised", (r.dir / "log.txt").read_text() if (r.dir / "log.txt").exists() else "")
+            r.plan["level_shift"] = 0
+            r.level["j"] = 2
+            r.raise_level("j")
+            self.assertIn("j: thinking level raised to 3", (r.dir / "log.txt").read_text())
+            r.plan["breaker_rounds"] = 0
+            r.goal_checked = True
+            r.stuck = {"tester:R6"}
+            r.score = lambda *a: (1, 2, [("tester:R6", "x")])
+            r.loop()
+            log = (r.dir / "log.txt").read_text()
+            self.assertIn("done: 1 failure(s) given up on: tester:R6", log)
+            self.assertNotIn("all tests pass", log)
 
 
 if __name__ == "__main__":

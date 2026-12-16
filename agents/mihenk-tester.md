@@ -12,6 +12,12 @@ permissions:
   - action: read
     resource: ".mihenk/task.md"
     effect: allow
+  - action: read
+    resource: ".mihenk/ambiguities.md"
+    effect: allow
+  - action: read
+    resource: ".mihenk/coverage.md"
+    effect: allow
   - action: edit
     resource: ".mihenk/coverage.md"
     effect: allow

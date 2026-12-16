@@ -22,6 +22,9 @@ permissions:
     resource: ".mihenk/task.md"
     effect: allow
   - action: read
+    resource: ".mihenk/ambiguities.md"
+    effect: allow
+  - action: read
     resource: ".mihenk/coverage.md"
     effect: allow
 ---

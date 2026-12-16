@@ -1,8 +1,10 @@
 # Mihenk
 
-*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 4.3 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
+> **Branch `hibrit`:** experimental version with two cooperating models (`--profile hybrid`). The stable version is on `main`. See [Two models](#two-models-profile-hybrid).
 
-A harness that tests the code a **local** LLM says is "done". A Python script runs the loop; each role runs as an [OpenCode](https://opencode.ai) agent against an OpenAI-compatible model server (local GPU or Google Colab NVIDIA A100). The first target is embedded C: power-fail-safe storage on NOR flash.
+*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 4.6 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
+
+A harness that tests the code a **local** LLM says is "done". A Python script runs the loop; each role runs as an [OpenCode](https://opencode.ai) agent against an OpenAI-compatible model server (local GPU or Google Colab). The first target is embedded C: power-fail-safe storage on NOR flash.
 
 Plan: [docs/PLAN.tr.md](docs/PLAN.tr.md) (Turkish) · Flow analysis: [docs/AKIS-ANALIZI.tr.md](docs/AKIS-ANALIZI.tr.md) (Turkish).
 
@@ -30,6 +32,7 @@ What makes a decision trustworthy here:
 | Profile | For | Roles |
 |---|---|---|
 | `heavy` | a new module or large change with easy-to-miss rules (faults, persistence, resource limits) | reader, tester, modeler, two solvers, distinguisher, worker, breaker, architect |
+| `hybrid` | as `heavy`, with a second model (chosen with `--profile hybrid`, needs `second_model`) | as `heavy`, but both models write a test and a solution, attack each other's solution and choose together; arbiters and referees are pairs of two models |
 | `medium` | a feature or bug fix within the existing design | tester, worker, one breaker round |
 | `light` | a small mechanical change | tester, worker |
 | `review` | explain or analyse code; nothing is changed | two reviewers, merger |
@@ -102,7 +105,9 @@ Optional settings:
 | `breaker_focus` | true | Odd breaker rounds from the third on start from different sections of the specification (its `##`/`###` headings). Every round is also told what earlier rounds found. |
 | `breaker_rescue` | true | A breaker that was stopped at its limit, or reported a bug its test does not show, gets a follow-up of at most `breaker_rescue_minutes` (15) to turn its finding into a test. |
 | `breaker_audit` | true | Even breaker rounds audit the specification rule by rule instead of attacking the code: all roles share one model, so a shared misreading passes every own test. |
-| `role_models` | none | A model per role, for example `{"modeler": "other/model", "solver": "other/model"}`. With one model for every role the heavy profile's voters share its misreadings of the specification; the run log warns about it. |
+| `role_models` | none | A model per role, for example `{"modeler": "other/model", "solver": "other/model"}`. With one model for every role the heavy profile's voters share its misreadings of the specification; the run log warns about it. A list gives each member of a pair its own model: `{"arbiter": ["colab/qwen4", "colab/inkling"]}` (also `referee`, and `solver` for a and b). |
+| `second_model` | none | The second model of the `hybrid` profile, for example `"colab/inkling"`; `role_models` overrides single roles. |
+| `improve_rounds` | 2 | `hybrid`: how often both authors improve their solutions when the two models do not choose the same one. |
 | `perf_budget` | none | Seconds a test may take: one number for every test, or `{"tester": 30, "breaker_*": 20}` by test name. A slower test is a failure `perf:<test>` that a worker fixes like any other. |
 | `score_repeat` | 1 | How many times the external scorer (`--score-cmd`) runs after each accepted change; its time is logged. |
 | `breaker_max_minutes` | none | Time limit for all breaker rounds together. Breaker rounds also stop after two bugs in a row that the breakers found and the workers could not fix. |
@@ -118,6 +123,38 @@ The tester's model and the modeler's model are swapped in for the editable sourc
 Known limits of the isolation:
 - Referees and the arbiter work in copies that do not hold the solution source. The tester works in the project; for new code the source is still a stub, for a change to existing code it must build against the real code. A `read: deny` rule alone does not stop a role with a shell from reading a file.
 - The sandbox keeps the network: the roles reach the model server through it. OpenCode's web search is denied, but a shell command could still reach the network.
+
+## Two models (profile `hybrid`)
+
+Both models work from the specification, independently:
+
+1. Each writes a test with its own reference model, and a solution.
+2. Every test runs on both solutions. A check that most of the independent implementations fail is settled by two arbiters, one per model; a wrong check is repaired (first test) or leaves the gate (second test).
+3. Each model reads the other one's solution and tries to break it with a test, which then runs on both solutions.
+4. The solution with fewer failing rules is kept. If they are equal, a jury of both models reads both solutions without knowing the authors. If the jurors do not name the same one, each author improves its own solution from the findings (undone if a test gets worse) and the choice starts again, `improve_rounds` times at most; then the test result decides.
+5. In the fix loop the breakers alternate between the models, and a bug that two attempts did not fix goes to the other model's architect and worker.
+
+A verdict of a pair counts only when both models give it; when they disagree the check leaves the gate, as with two disagreeing judges of one model. A judge that gives no verdict is asked once more.
+
+- The model server (Basalt with two models in its config) holds one model at a time and loads another on request. Mihenk therefore groups parallel jobs by model, asks all probes of the vote first and all arbiters after them, and has the model loaded (`POST /v1/load`) before a role starts, so that the load counts against no role's time limit.
+- Each model may have its own number of slots; Mihenk asks the server after the first load.
+- At the end the log gives calls, tokens and minutes per model, the number and time of the swaps, and how often the two models disagreed. `events.jsonl` holds every pair of verdicts.
+
+```json
+{ "model": "colab/qwen4", "model_parallel": "colab/qwen4", "second_model": "colab/inkling", "parallel": 3 }
+```
+
+Start it on a Colab L4:
+
+1. Open [`colab/qwen4_inkling_basalt_l4.ipynb`](https://colab.research.google.com/github/coskunergan/mihenk/blob/hibrit/colab/qwen4_inkling_basalt_l4.ipynb), select the L4 GPU and run its single cell. It installs both models, measures their speed and opens a tunnel.
+2. `bash colab/connect.sh https://XXXX.trycloudflare.com` adds both models to the OpenCode configuration.
+3. `python3 mihenk.py run benchmark/kvstore --config benchmark/kvstore/colab-hibrit.json --profile hybrid --minutes 0 --sandbox`
+
+Details and measured speeds: [colab/README.md](colab/README.md) (Turkish).
+
+Status: the driver's own tests pass with stand-in models. A full run of the profile on a real task has not been scored yet, so it is not known whether it beats `heavy` or a single agent.
+
+In every profile, a worker or the architect can report `TEST DEFECT: file:line — why` with the values it observed. Two referees then judge the check again, once, even if it was judged right before. If both agree, the tester repairs the test; a repair that loses checks or disables fault helpers is undone and the check leaves the gate.
 
 ## Running on Google Colab (NVIDIA A100-SXM4-40GB)
 

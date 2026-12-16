@@ -24,6 +24,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import random
 import re
 import select
 import shutil
@@ -40,11 +41,11 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-MIHENK_VERSION = "4.3"
+MIHENK_VERSION = "4.6"
 STATE_VERSION = 1        # layout of <run>/state.json, the checkpoint `mihenk.py resume` reads
 ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 35, "breaker": 35, "architect": 30, "referee": 20,
                 "assessor": 4, "planner": 4, "reviewer": 25, "merger": 25, "distinguisher": 30, "arbiter": 15,
-                "checker": 15, "reporter": 10, "coder": 180, "modeler": 35, "reader": 20}  # minutes
+                "checker": 15, "juror": 25, "reporter": 10, "coder": 180, "modeler": 35, "reader": 20}  # minutes
 # Roles whose time limit also follows their thinking budget: a level-4 architect may think 6 x 32K tokens, which
 # takes 32 minutes at 100 tok/s, so a fixed 30-minute limit cut it off before it wrote anything (run 20261214).
 BUDGET_TIMEOUT_ROLES = ("architect",)
@@ -77,6 +78,11 @@ FAILED = re.compile(r"^FAILED:\s*(\S+)(.*)$", re.M)
 # The tester's model has no device to fail, so the self-proof could not show it.
 FAULTS = re.compile(r"^FAULTS:?\s+(\S+)\s+armed=(\d+)\s+fired=(\d+)", re.M)
 HARNESS_DEFECT = re.compile(r"^[^\w\n]*HARNESS DEFECT:[^\w\n]*(?!(?:none|no|n/a)\b)\w", re.M | re.I)
+# A worker or the architect shows that the failing check itself is defective. Run 20261215-215356: a test called the
+# code under test directly without updating its own model, so two later checks asked for contradicting values. Eight
+# workers and two architects named that line; the check had been judged right before, so nobody was asked again.
+TEST_DEFECT = re.compile(r"^[^\w\n]*TEST DEFECT:[^\w\n]*(?!(?:none|no|nothing|n/a)\b)\w", re.M | re.I)
+MIN_CHECKS_KEPT = 0.95     # a repaired test must still run this share of its checks on the tester's model
 BUILD_DIRS = ("target", "build", ".pio", "CMakeFiles", "node_modules", "__pycache__")
 SOLVER_FOCUS = {
     "a": ("Design focus: favour the most direct state representation and explicit invariant checks with minimal "
@@ -92,7 +98,7 @@ SOLVER_FOCUS = {
 BUDGET_LEVELS = [2000, 4000, 8000, 16000, 32000]
 ROLE_START = {"tester": 2, "solver": 2, "worker": 2, "breaker": 2, "architect": 3, "referee": 2, "assessor": 0,
               "planner": 1, "distinguisher": 2, "arbiter": 2, "checker": 2, "reviewer": 2, "merger": 2,
-              "reporter": 1, "coder": 2, "modeler": 2, "reader": 2}
+              "reporter": 1, "coder": 2, "modeler": 2, "reader": 2, "juror": 2}
 # Hard coding, testing, and specification-judgment roles never start below level 2 (8k/request), and heavy profile's
 # level_shift (+1) pushes them to at least level 3 (16k/request; architect reaches level 4 = 32k/request).
 # A job's total thinking across all its requests is capped at JOB_FACTOR x its per-request budget. After that every
@@ -106,17 +112,23 @@ REF_TPS = 100.0         # reference single-slot token speed (tok/s) for ROLE_TIM
 MAX_TIMEOUT_SCALE = 3.0  # cap dynamic role timeout stretch on slower or multi-slot servers
 ROLE_MIN = {"tester": 2, "solver": 2, "modeler": 2, "worker": 2, "breaker": 2, "distinguisher": 2,
             "architect": 3, "referee": 2, "arbiter": 2, "checker": 2, "coder": 2, "reviewer": 1, "merger": 1,
-            "reader": 2}
+            "reader": 2, "juror": 2}
 ROLE_MAX = {"reviewer": 3, "merger": 3, "reporter": 1, "checker": 3, "architect": 4, "reader": 3,
             # level 4 is reserved for the architect; all other core roles can scale up to level 3 (16k/request)
             "worker": 3, "solver": 3, "tester": 3, "coder": 3, "modeler": 3, "breaker": 3,
-            "distinguisher": 3, "referee": 3, "arbiter": 3}
+            "distinguisher": 3, "referee": 3, "arbiter": 3, "juror": 3}
 # Profiles: which roles a job uses, the most breaker rounds, and a shift added to every assessed thinking level.
 PROFILES = {
     # ambiguity: a reader lists the sentences of the specification that can be read two ways before anyone writes
     # code or tests; all roles share one model, so a misreading is otherwise shared by every voter (run 20261214)
     "heavy":     {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1,
                   "ambiguity": True},
+    # hybrid: two models work side by side. Each writes a test from the specification and a solution; every test runs on
+    # both solutions, each model tries to break the other's solution, and the tests, then a jury of both models, choose.
+    # A verdict of a pair (arbiters, referees, jurors) counts only when the two models agree. The server holds one
+    # model at a time, so jobs are grouped by model.
+    "hybrid":    {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1,
+                  "ambiguity": True, "pair": True, "cross": True},
     "medium":     {"tester": True,  "solvers": 1, "breaker_rounds": 1, "architect": False, "level_shift": 0},
     "light":    {"tester": True,  "solvers": 1, "breaker_rounds": 0, "architect": False, "level_shift": -1},
     "review": {"tester": False, "solvers": 0, "breaker_rounds": 0, "architect": False, "level_shift": 0},
@@ -124,6 +136,15 @@ PROFILES = {
     "single":      {"tester": False, "solvers": 1, "breaker_rounds": 0, "architect": False, "level_shift": 0,
                  "baseline": True},
 }
+# Who does what in the hybrid profile when "role_models" does not say otherwise. A list gives each member of a pair its
+# own model: solver a/b, tester 1/2, odd/even breaker rounds, a worker's usual attempts / its attempt after the architect.
+HYBRID_ROLES = {"tester": ("first", "second"), "solver": ("first", "second"), "breaker": ("first", "second"),
+                "worker": ("first", "second"), "architect": "second", "juror": ("first", "second"),
+                "arbiter": ("first", "second"), "referee": ("first", "second"), "checker": ("second", "first")}
+# The role behind a job given to Run.parallel, so that jobs can be grouped by model.
+JOB_ROLE = {"phase_tester": "tester", "run_second_tester": "tester", "run_modeler": "modeler", "run_solver": "solver",
+            "improve_solver": "solver", "arbitrate": "arbiter", "settle_probe": "distinguisher"}
+SWAP_WAIT_MIN = 10.0       # how long a role waits for its model to be loaded before it starts anyway
 DEFAULT_PLAN = {"profile": "heavy", **PROFILES["heavy"], "reason": "default"}
 
 
@@ -506,7 +527,18 @@ class Run:
         self.cfg.setdefault("harness_file", "harness_mihenk.h")   # the tester's reusable harness, shared with breakers
         self.cfg.setdefault("model2_file", "model2_mihenk.c")    # the modeler's independent model
         self.cfg.setdefault("breaker_glob", "breaker_*.c")
+        # the second model's test of the specification and its harness. Its name matches breaker_glob, so it is collected,
+        # protected and copied like every other added test
+        self.cross_file = self.cfg["breaker_glob"].replace("*", "cross")
+        self.cross_test = Path(self.cross_file).stem
+        h = Path(self.cfg["harness_file"])
+        self.harness2_file = str(h.with_name(h.stem + "_cross" + h.suffix))
         self.cfg.setdefault("test_timeout", 120)
+        if getattr(args, "profile", None) == "hybrid" and self.cfg.get("second_model"):
+            pick = {"first": self.cfg["model"], "second": self.cfg["second_model"]}
+            self.cfg["role_models"] = {
+                **{role: [pick[x] for x in who] if isinstance(who, tuple) else pick[who]
+                   for role, who in HYBRID_ROLES.items()}, **self.cfg.get("role_models", {})}
         stamp = time.strftime("%Y%m%d-%H%M%S")
         self.dir = Path(args.run_dir or Path.home() / "mihenk-runs" / stamp).resolve()
         self.work = self.dir / "work"
@@ -522,14 +554,22 @@ class Run:
         self.lock = threading.Lock()
         self.in_parallel = False
         self.running = {}    # slot -> running OpenCode process
+        self.swap_lock = threading.RLock()
+        self.loaded = None         # the model the server holds now, when the run uses several of its models
+        self.model_slots = {}      # model -> how many requests the server runs at once with it
+        self.model_use = {}        # model -> {"calls", "requests", "reasoning", "completion", "minutes"}
+        self.swaps, self.swap_seconds = 0, 0.0
+        self.pair_log = []         # verdicts of the pairs that two different models judged
         self.upstream_url = None   # the model server's base URL (from the OpenCode config)
         self.aborting = False
+        self.stopping = False      # a signal stopped the run: no role is started again
         self.cache_root = Path.home() / "mihenk-runs" / "cache"
         self.t0 = time.time()
         self.attempts = {}   # bug key -> number of worker attempts
         self.stuck = set()      # bug keys given up on
         self.disputed = set()   # test checks the referee judged wrong and the tester could not fix
         self.validated = set()  # test checks the referee already judged
+        self.rechecked = set()  # checks judged again because a worker or the architect showed a defect in the test
         self.level = {}         # job key -> current thinking level (raised when a job fails)
         self.extra_bugs = []    # bugs found without a test (distinguisher, goal checker): (key, text)
         self.extra_meta = {}    # bug key -> how to check that a bug without a test is gone
@@ -637,11 +677,12 @@ class Run:
             text = text[:i] + f'\n  "permissions": [{rule}],' + text[i:]
         text = self.ensure_model(text, self.cfg["model"], self.cfg.get("context", 262144))
         text = self.ensure_model(text, self.cfg["model_parallel"], self.cfg.get("context_parallel", 262144))
-        for role_model in self.cfg.get("role_models", {}).values():
+        for role_model in self.role_model_names():
             text = self.ensure_model(text, role_model, self.cfg.get("context", 262144))
         base = self.base_url(text)
         if base:
             self.upstream_url = base.group(1)
+        self.switch_model(self.cfg["model"])     # the slot count below is the loaded model's
         slots = self.slot_count()
         ctx_lim = int(self.cfg.get("context_parallel" if slots > 1 else "context", self.cfg.get("context", 262144)))
         for k in range(slots):
@@ -713,9 +754,120 @@ class Run:
                 text = text[:end_fm] + "\n" + deny.rstrip("\n") + text[end_fm:]
             (dest / f.name).write_text(text)
 
+    # ---------- several models on one server ----------
+    @staticmethod
+    def weights(model):
+        """The weights behind a model name: provider/name without the #variant and the parallel alias (name-par)."""
+        return re.sub(r"-par$", "", str(model).split("#")[0])
+
+    def role_model_names(self):
+        """Every model named in "role_models"; a role's value is one model or a list, one per member of a pair."""
+        return [m for v in self.cfg.get("role_models", {}).values() for m in (v if isinstance(v, list) else [v])]
+
+    def role_model(self, role, seat=0):
+        m = self.cfg.get("role_models", {}).get(role)
+        if isinstance(m, list):
+            m = m[seat % len(m)] if m else None
+        return m or (self.cfg["model_parallel"] if self.in_parallel else self.cfg["model"])
+
+    def seat(self, role, n):
+        """The extra argument that gives member n of a pair its own model, if the role has a list of models."""
+        return {"seat": n} if isinstance(self.cfg.get("role_models", {}).get(role), list) else {}
+
+    def swappable(self, model):
+        """The model's name if the run's server has to load it in place of another one, else None: a model of
+        another provider runs elsewhere, and a run with one model never swaps."""
+        prov = self.cfg["model"].partition("/")[0]
+        own = {self.weights(m) for m in [self.cfg["model"], self.cfg["model_parallel"], *self.role_model_names()]
+               if str(m).partition("/")[0] == prov}
+        w = self.weights(model)
+        return w if len(own) > 1 and w in own else None
+
+    def switch_model(self, model):
+        """Have the server load this model before a role starts, so that the load counts against no role's time limit
+        or stall guard. Basalt's POST /v1/load answers when the model is loaded; a tunnel may cut a long answer off,
+        so it is asked again. A server without that route swaps on the first request."""
+        model = self.swappable(model)
+        if not model:
+            return
+        with self.swap_lock:
+            if model == self.loaded:
+                return
+            self.wait_upstream("the model change")
+            t = time.time()
+            error = ""
+            while self.upstream_url and time.time() - t < SWAP_WAIT_MIN * 60:
+                req = urllib.request.Request(self.upstream_url.rstrip("/") + "/load", method="POST",
+                                             data=json.dumps({"model": model.partition("/")[2]}).encode(),
+                                             headers={"Content-Type": "application/json"})
+                try:
+                    with urllib.request.urlopen(req, timeout=90) as resp:
+                        resp.read()
+                    error = ""
+                    break
+                except urllib.error.HTTPError as e:
+                    error = f"HTTP {e.code}"
+                    if e.code not in UPSTREAM_DOWN and e.code != 409:    # 409: a request is still running
+                        break
+                except (OSError, http.client.HTTPException) as e:
+                    error = str(e) or type(e).__name__
+                time.sleep(float(self.cfg.get("swap_poll_seconds", 5)))
+            took = time.time() - t
+            if error:
+                self.log(f"WARNING: the server did not confirm loading {model} ({error}); the first request loads it")
+            if self.loaded is not None:
+                self.swaps += 1
+                self.swap_seconds += took
+            self.log(f"model loaded: {model} ({took:.0f} s" + (f", swap {self.swaps})" if self.swaps else ")"),
+                     model=model, seconds=round(took, 1))
+            self.loaded = model
+            if model not in self.model_slots:
+                self.model_slots[model] = self.loaded_slots()
+
+    def loaded_slots(self):
+        """Slots of the model the server holds now: Basalt gives each model its own number. None if unknown."""
+        n = self.server_slots()
+        if n or not self.upstream_url:
+            return n
+        try:
+            with urllib.request.urlopen(re.sub(r"/v1/?$", "", self.upstream_url.rstrip("/")) + "/metrics",
+                                        timeout=15) as resp:
+                n = json.loads(resp.read().decode("utf-8", "replace"))["engine"].get("batch_slots")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+        return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else None
+
+    def job_model(self, fn, kw):
+        """The server model a parallel job runs on, or None if it can run beside any other."""
+        role = kw.get("role") or JOB_ROLE.get(getattr(fn, "__name__", ""))
+        if not role:
+            return None
+        seat = ("ab".find(str(kw.get("name"))) if role == "solver" else
+                1 if getattr(fn, "__name__", "") == "run_second_tester" else kw.get("seat", 0))
+        return self.swappable(self.role_model(role, max(0, seat)))
+
     def parallel(self, jobs):
-        """Run jobs at the same time, at most one per slot. When a job finishes, its slot takes the next job,
-        so a slot that finishes early is not left idle. jobs: list of (function, kwargs); each takes slot=."""
+        """Run jobs at the same time, grouped by model: the server holds one model, so a job that waits for another
+        one would leave its slot idle, and alternating requests would swap the model at every turn. The group of the
+        loaded model runs first. Results come in the order of the jobs."""
+        self.in_parallel = len(self.homes) > 1 and len(jobs) > 1    # it decides a role's default model
+        try:
+            models = [self.job_model(fn, kw) for fn, kw in jobs]
+        finally:
+            self.in_parallel = False
+        order = sorted({m for m in models if m}, key=lambda m: (m != self.loaded, models.index(m)))
+        if len(order) < 2:
+            return self.run_group(jobs, order[0] if order else None)
+        results = [None] * len(jobs)
+        for m in order:
+            idx = [i for i, x in enumerate(models) if x == m or (x is None and m == order[0])]
+            for i, res in zip(idx, self.run_group([jobs[i] for i in idx], m)):
+                results[i] = res
+        return results
+
+    def run_group(self, jobs, model=None):
+        """Run jobs of one model at the same time, at most one per slot. When a job finishes, its slot takes the next
+        job, so a slot that finishes early is not left idle. jobs: list of (function, kwargs); each takes slot=."""
         if len(self.homes) < 2 or len(jobs) < 2:
             return [fn(slot=0, **kw) for fn, kw in jobs]
         self.in_parallel = True
@@ -747,8 +899,11 @@ class Run:
                         kill_proc(proc)
                     return
 
-        threads = [threading.Thread(target=worker, args=(s,)) for s in range(min(len(self.homes), len(jobs)))]
         try:
+            if model:
+                self.switch_model(model)
+            slots = min(len(self.homes), self.model_slots.get(model) or len(self.homes), len(jobs))
+            threads = [threading.Thread(target=worker, args=(s,)) for s in range(slots)]
             for th in threads:
                 th.start()
             for th in threads:
@@ -775,7 +930,7 @@ class Run:
         git(path, "commit", "-qm", "mihenk: start")
 
     # ---------- running roles ----------
-    def assess(self, role, message, key, slot=0):
+    def assess(self, role, message, key, slot=0, seat=0):
         """Thinking level for a job. A short assessor call rates a new job; a job that already failed
         keeps its raised level."""
         if key in self.level:
@@ -784,9 +939,12 @@ class Run:
             return max(ROLE_START.get(role, 2), ROLE_MIN.get(role, 0))
         task_head = (self.task_text()[:3000]
                      if (self.work / ".mihenk" / "task.md").exists() or self.question else "")
+        # the job's own model rates it: it is the next one to run, so the short question costs no extra swap
+        own = self.role_model(role, seat)
+        kw = ({"model": own} if self.swappable(own) and "assessor" not in self.cfg.get("role_models", {}) else {})
         out = self.call("assessor", self.work,
                         f"Task excerpt:\n{task_head}\n\nRole: {role}\nJob:\n{message[:6000]}",
-                        f"assess {key}", level=0, slot=slot)
+                        f"assess {key}", level=0, slot=slot, **kw)
         m = re.findall(r"LEVEL:\s*([0-4])", out)
         lvl = int(m[-1]) if m else ROLE_START.get(role, 2)
         lvl = max(ROLE_MIN.get(role, 0), lvl)
@@ -798,7 +956,11 @@ class Run:
     def raise_level(self, key, role="worker"):
         cur = max(self.level.get(key, ROLE_START.get(role, 2)), ROLE_MIN.get(role, 0))
         self.level[key] = min(cur + 1, len(BUDGET_LEVELS) - 1)
-        self.log(f"{key}: thinking level raised to {self.level[key]}")
+        # the level the role really gets: the profile's shift added, capped at the role's highest level
+        shift, top = self.plan.get("level_shift", 0), ROLE_MAX.get(role, len(BUDGET_LEVELS) - 1)
+        old, new = min(cur + shift, top), min(self.level[key] + shift, top)
+        if new > old:
+            self.log(f"{key}: thinking level raised to {new}")
 
     @staticmethod
     def latest_mtime(path):
@@ -812,11 +974,13 @@ class Run:
                     pass
         return latest
 
-    def call(self, role, workdir, message, title, level=None, slot=0, deliverable=None, limit=None):
+    def call(self, role, workdir, message, title, level=None, slot=0, deliverable=None, limit=None,
+             seat=0, model=None):
         """Run one role with OpenCode in a fresh session at a thinking level. Returns the role's whole output.
         deliverable: the file the role must write. For a role in budget_timeout_roles that is still active when its
         time runs out and has not written it yet, the limit is extended in EXTEND_STEP_MIN steps, up to
         "<role>_max_minutes" in mihenk.json (default twice the limit). limit: a lower time limit in minutes.
+        seat: which model of the role's list in "role_models" to use; model: use this one instead.
         While the model server is away the role keeps its session and its clock stops (watch_outage); a role that
         ends because of the network is started again without using up its one retry."""
         if level is None:
@@ -846,8 +1010,7 @@ class Run:
             before_empty = getattr(proxy, "empty_streams", 0)
         minutes, live_tps = self.role_timeout(role, slot, level)
         extendable = deliverable is not None and role in self.budget_timeout_roles()
-        model = (self.cfg.get("role_models", {}).get(role)
-                 or (self.cfg["model_parallel"] if self.in_parallel else self.cfg["model"]))
+        model = model or self.role_model(role, seat)
         cmd = ["opencode", "run", "--standalone", "--auto", "--agent", f"mihenk-{role}",
                "-m", model, "--title", title, message]
         env = {"HOME": str(home), "PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8", "TERM": "dumb"}
@@ -857,10 +1020,12 @@ class Run:
             cwd = None
         else:
             cwd = workdir
-        if self.aborting:
-            raise SystemExit(f"mihenk: {role} not started, another parallel job stopped the run")
+        if self.aborting or self.stopping:
+            raise SystemExit(f"mihenk: {role} not started, the run is being stopped")
         self.wait_upstream(role)
-        self.log(f"{role} start: {title}")
+        self.switch_model(model)
+        several = self.swappable(model)
+        self.log(f"{role} start: {title}" + (f" on {several.partition('/')[2]}" if several else ""))
         t = time.time()
         stall_limit = float(self.cfg.get("stall_timeout", 600))
         retry_delay = float(self.cfg.get("retry_delay", 2.0))
@@ -951,6 +1116,8 @@ class Run:
                         p.stdout.close()
                     except OSError:
                         pass
+            if self.stopping:
+                raise SystemExit(f"mihenk: {role} stopped by a signal")
             if (not self.aborting and not timed_out and p.returncode != 0 and net_retries < NET_RETRIES
                     and self.minutes_left() > 5
                     and ((proxy and proxy.outages > outages_before) or not self.upstream_ok())):
@@ -989,6 +1156,13 @@ class Run:
             used = (f", level {level} ({BUDGET_LEVELS[level]} tokens/request, {proxy.job_cap} per job{capped}), "
                     f"{d['requests']} requests, "
                     f"thinking {d['reasoning']}, output {d['completion']}{tps_str}")
+            with self.lock:
+                use = self.model_use.setdefault(self.weights(model), {"calls": 0, "requests": 0, "reasoning": 0,
+                                                                      "completion": 0, "minutes": 0.0})
+                use["calls"] += 1
+                use["minutes"] += (time.time() - t) / 60
+                for k in ("requests", "reasoning", "completion"):
+                    use[k] += d[k]
         self.last_call = {"capped": bool(proxy and proxy.job_used >= proxy.job_cap), "timed_out": timed_out}
         self.last_call_failed = (p.returncode != 0 and not timed_out and req_delta == 0)
         self.log(f"{role} done in {(time.time() - t) / 60:.1f} min{used}", report=out[-600:])
@@ -1100,6 +1274,7 @@ class Run:
             if not old or not new or new == old:
                 return False
             self.upstream_url = new
+            self.loaded = None       # a new server: what it holds is not known
             for proxy in self.proxies:
                 proxy.retarget(new)
             if not self.proxies:     # --no-budget: the private configs hold the address itself
@@ -1158,10 +1333,13 @@ class Run:
     def stop_on_signal(self, signum, _frame):
         """SIGTERM/SIGINT: stop the running roles with their process groups (without --sandbox nothing else
         would: every role runs in its own session) and leave the run resumable from its last checkpoint."""
+        self.stopping = True
         for proc in list(self.running.values()):
             kill_proc(proc)
-        raise SystemExit(f"mihenk: stopped by signal {signum}. Continue with: "
-                         f"python3 {Path(__file__).resolve()} resume {self.dir}")
+        again = (f"Continue with: python3 {Path(__file__).resolve()} resume {self.dir}"
+                 if (self.dir / "state.json").exists() else
+                 "It has no checkpoint yet; start it again with `run` (finished parts come from the cache)")
+        raise SystemExit(f"mihenk: stopped by signal {signum}. {again}")
 
     def bwrap(self, workdir, home=None):
         home = home or self.home
@@ -1294,9 +1472,10 @@ class Run:
         self.log(f"external score ({label}): {' | '.join(results)}")
 
     # ---------- phases ----------
-    def weights_id(self):
+    def weights_id(self, role=None, seat=0):
         """The model for cache keys: a parallel alias (name-par) serves the same weights as name."""
-        return re.sub(r"-par(?=#|$)", "", self.cfg["model"])
+        named = role in self.cfg.get("role_models", {})
+        return re.sub(r"-par(?=#|$)", "", self.role_model(role, seat) if named else self.cfg["model"])
 
     def tester_key(self, message):
         """Everything the tester's output depends on: its role file, the job message, the model,
@@ -1313,11 +1492,11 @@ class Run:
                 h.update(str(rel).encode())
                 h.update(f.read_bytes())
 
-    def key_base(self, role_file, message):
+    def key_base(self, role_file, message, seat=0):
         h = hashlib.sha256()
         h.update((self.agents / role_file).read_bytes())
         h.update(message.encode())
-        h.update(self.weights_id().encode())
+        h.update(self.weights_id(Path(role_file).stem.replace("mihenk-", ""), seat).encode())
         h.update(str(self.plan.get("level_shift", 0)).encode())   # a profile's thinking level changes the output
         return h
 
@@ -1387,11 +1566,37 @@ class Run:
         if self.plan.get("profile") != "heavy":
             return
         models = {str(m).split("#")[0] for m in [self.cfg["model"], self.cfg["model_parallel"],
-                                                 *self.cfg.get("role_models", {}).values()]}
+                                                 *self.role_model_names()]}
         if len(models) == 1:
             self.log(f"WARNING: every role runs on one model ({models.pop()}); the tester, modeler and solvers "
                      f"share its misreadings of the specification. Set \"role_models\" in mihenk.json to give the "
                      f"modeler or a solver another model.")
+
+    def two_models(self, role):
+        """True if the two members of this role's pair run on different models."""
+        return self.weights(self.role_model(role, 0)) != self.weights(self.role_model(role, 1))
+
+    def note_pair(self, role, what, verdicts):
+        """Record a verdict pair of two different models: how often they disagree, and on what, is what shows whether
+        the second model adds anything."""
+        if not self.two_models(role):
+            return
+        names = [self.weights(self.role_model(role, n)).partition("/")[2] for n in (0, 1)]
+        row = {"role": role, "what": what, **{m: v or "NONE" for m, v in zip(names, verdicts)}}
+        self.pair_log.append(row)
+        if verdicts[0] != verdicts[1]:
+            self.log(f"the two models disagree on {what}: " + ", ".join(f"{m} {row[m]}" for m in names), pair=row)
+
+    def log_models(self):
+        """What each model did and what the swaps cost."""
+        if not self.swappable(self.cfg["model"]):
+            return
+        for m, u in sorted(self.model_use.items()):
+            self.log(f"model {m}: {u['calls']} calls, {u['requests']} requests, thinking {u['reasoning']}, "
+                     f"output {u['completion']}, {u['minutes']:.0f} role minutes", **u)
+        split = sum(1 for row in self.pair_log if len(set(list(row.values())[2:])) > 1)
+        self.log(f"model swaps: {self.swaps}, {self.swap_seconds / 60:.1f} min; two-model verdicts: "
+                 f"{len(self.pair_log)}, disagreements: {split}", pairs=self.pair_log)
 
     def use_reference_model(self):
         return bool(self.cfg.get("reference_model", not self.existing_code()))
@@ -1419,7 +1624,10 @@ class Run:
         if name not in PROFILES:
             name, reason = "heavy", f"unknown profile {name!r}"
         self.plan = {"profile": name, **PROFILES[name], "reason": reason}
-        if self.existing_code() and self.plan["profile"] != "heavy":
+        if self.plan.get("pair") and not (self.two_models("arbiter") and self.two_models("referee")):
+            raise SystemExit("mihenk: the hybrid profile needs two models. Set \"second_model\" in mihenk.json, or lists "
+                             "of two models for \"arbiter\" and \"referee\" in \"role_models\".")
+        if self.existing_code() and self.plan["profile"] not in ("heavy", "hybrid"):
             self.plan["solvers"] = 0      # light/medium edit in place; heavy still compares two independent branches
         if "solvers" in self.cfg:
             self.plan["solvers"] = int(self.cfg["solvers"])
@@ -1516,7 +1724,7 @@ class Run:
     def solver_key(self, message, slot, base=None):
         """A solver's output depends on its role file, the job message, the model, the project files,
         the tester's test and its slot (a or b: two independent runs)."""
-        h = self.key_base("mihenk-solver.md", message)
+        h = self.key_base("mihenk-solver.md", message, "ab".find(slot))
         h.update(slot.encode())
         # hash the solver's own copy, made before the tester wrote: the shared workspace changes while the
         # tester runs at the same time, which made the key depend on timing
@@ -1551,7 +1759,8 @@ class Run:
             self.cache_copy(files, cache, d)
             self.log(f"solver {name} reused from cache {cache.name}")
             return
-        self.call("solver", d, msg, f"solver {name}", level=level, slot=slot)
+        seat = self.seat("solver", "ab".find(name))
+        self.call("solver", d, msg, f"solver {name}", level=level, slot=slot, **seat)
         _, _, b_fails = self.score(d, [("basic", self.cfg["basic_test"])])
         if b_fails and self.minutes_left() > 10:
             self.log(f"solver {name} failed the basic test; running recovery pass")
@@ -1559,7 +1768,7 @@ class Run:
                       f"Your solution in {', '.join(self.cfg['editable'])} does not build or fails the basic test. "
                       f"Fix all build errors and failures now:\n{b_fails[0][1][-4000:]}",
                       f"solver {name} recovery", level=min(level + 1, ROLE_MAX["solver"]), slot=slot,
-                      limit=float(self.cfg.get("solver_recovery_minutes", 30)))
+                      limit=float(self.cfg.get("solver_recovery_minutes", 30)), **seat)
             _, _, b_fails = self.score(d, [("basic", self.cfg["basic_test"])])
         # only a solution that builds and passes the basic test is worth reusing
         if b_fails:
@@ -1579,10 +1788,12 @@ class Run:
 
     def copy_tests_to(self, d):
         """Every solution is judged by the same, current tests."""
-        for name in (self.cfg["tester_file"], self.cfg["harness_file"]):
-            if (self.work / name).exists():
-                (d / name).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy(self.work / name, d / name)
+        for old in d.glob(self.cfg["breaker_glob"]):
+            if not (self.work / old.relative_to(d)).exists():
+                old.unlink()                             # a test judged wrong and removed
+        for name in self.protected():
+            (d / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(self.work / name, d / name)
 
     def rank(self, d):
         """Ranking key of a solution: fewest failing rules first (one bug can fail thousands of checks in long
@@ -1605,6 +1816,8 @@ class Run:
                 os.replace(dirs.pop(n), self.dir / f"dropped_sol_{n}")
                 names = [x for x in names if x != n]
                 self.log(f"solver {n} dropped: it fails the basic test and the other solution passes it")
+        if self.plan.get("cross"):
+            self.install_cross_test()
         for d in dirs.values():
             self.copy_tests_to(d)
         self.check_faults(list(dirs.values()))
@@ -1614,13 +1827,17 @@ class Run:
         self.vote()
         for d in dirs.values():
             self.copy_tests_to(d)
+        chosen = None
+        if self.plan.get("cross") and len(names) == 2:
+            self.cross_break(dirs)
+            chosen = self.choose(dirs)
         results = []
         for name, d in dirs.items():
             key, p, t_ = self.rank(d)
             self.log(f"solver {name}: {p}/{t_} ({key[1]} failing checks in {key[0]} rules)")
             self.external_score(d, f"solver {name}")
             results.append((key, name, d))
-        key, best_name, best_dir = min(results)
+        key, best_name, best_dir = next((x for x in results if x[1] == chosen), None) or min(results)
         for f in self.cfg["editable"]:
             shutil.copy(best_dir / f, self.work / f)
         notes = best_dir / ".mihenk" / "solution-notes.md"
@@ -1630,6 +1847,11 @@ class Run:
         git(self.work, "commit", "-qm", f"mihenk: solver {best_name} ({key[1]} failing in {key[0]} rules)")
         self.log(f"kept solver {best_name} ({key[1]} failing checks in {key[0]} rules)",
                  ranking={n: list(k) for k, n, _ in results})
+        if self.plan.get("pair"):
+            if self.minutes_left() > 30:
+                self.set_stage("cross-check", 55, "cross-checking the kept solution")
+                self.cross_check(best_name, len(names) == 2, self.use_reference_model())
+            return
         if len(names) == 2 and self.minutes_left() > 30:
             self.set_stage("cross-check", 55, "distinguishing solver a vs solver b")
             self.distinguish(best_name)
@@ -1637,12 +1859,146 @@ class Run:
             self.set_stage("cross-check", 58, "cross-checking against independent model")
             self.distinguish_model()
 
-    def model_cmd(self, model=None):
+    def cross_break(self, dirs):
+        """Each model reads the other one's solution and tries to prove a bug with a test. The test joins the pool and
+        runs on both solutions, so the same mistake in the attacker's own solution shows too. Two referees judge a
+        failing check before it counts."""
+        if self.minutes_left() < 40:
+            return
+        self.set_stage("cross-break", 52, "each model tries to break the other one's solution")
+        suffix, parent = Path(self.cfg["tester_file"]).suffix, Path(self.cross_file).parent
+        jobs, files = [], {}
+        for n, seat in (("a", 1), ("b", 0)):             # solver a is the first model's, so the second attacks it
+            f = str(parent / f"breaker_x{n}{suffix}")
+            box = files[n] = (f, self.impl_dir(f"attack {n}", dirs[n]))
+            jobs.append((self.call, {
+                "role": "breaker", "workdir": box[1], "title": f"breaker on solution {n}", **self.seat("breaker", seat),
+                "message": f"Find a violation the current tests miss. Name your test file `{f}`.\n"
+                           f"Use the harness `{self.cfg['harness_file']}` and the coverage map `.mihenk/coverage.md`.\n"
+                           f"It is built and run with: {self.test_cmd(f)}"}))
+        self.parallel(jobs)
+        for n, (f, box) in files.items():
+            if not (box / f).exists():
+                self.log(f"solution {n}: the other model wrote no test against it")
+                continue
+            self.cache_copy([f], box, self.work)
+            stem, cmd = Path(f).stem, self.test_cmd(f)
+            for d in dirs.values():
+                self.copy_tests_to(d)
+            fails = {m: self.score(d, [(stem, cmd)])[2] for m, d in dirs.items()}
+            if all(any("error" in t.lower() and ":" not in k for k, t in fs) for fs in fails.values()):
+                (self.work / f).unlink()
+                self.log(f"test {f} does not build; removed")
+                continue
+            git(self.work, "add", "-f", "--", f)
+            git(self.work, "commit", "-qm", f"mihenk: test against solution {n}")
+            for k, t in {k: t for fs in fails.values() for k, t in fs}.items():
+                if (self.work / f).exists():
+                    self.validate(k, t)
+            left = {m: [k for k, _ in fs if k not in self.disputed and stem not in self.disputed] for m, fs in fails.items()}
+            self.log(f"solution {n}: the test of the other model fails on " + ", ".join(
+                f"{m}: {len(ks)} rule(s)" for m, ks in left.items()), fails=left)
+        for d in dirs.values():
+            self.copy_tests_to(d)
+
+    def choose(self, dirs):
+        """The better of two solutions. The tests decide; when both fail equally many rules, a jury of both models
+        reads both solutions without knowing the authors. If the jurors do not name the same one, each author
+        improves its own solution from the findings and the choice starts again, "improve_rounds" times at most."""
+        rounds = int(self.cfg.get("improve_rounds", 2))
+        for n in range(rounds + 1):
+            self.set_stage("choose", 53, f"choosing between the two solutions (round {n + 1})")
+            ranks = {x: self.rank(d)[0] for x, d in dirs.items()}
+            best = min(ranks, key=lambda x: (ranks[x], x))
+            if ranks["a"][0] != ranks["b"][0]:
+                self.log(f"solution {best} chosen by the tests ({ranks['a'][0]} and {ranks['b'][0]} failing rules)")
+                return best
+            if self.minutes_left() < 40:
+                break
+            votes, findings = self.jury(dirs, n)
+            if votes[0] == votes[1] and votes[0] in dirs:
+                self.log(f"solution {votes[0]} chosen by both models")
+                return votes[0]
+            if n == rounds or not self.improve(dirs, findings):
+                break
+        self.log(f"the two models do not agree on a solution; {best} chosen by its test result")
+        return best
+
+    def jury(self, dirs, n):
+        """Both models read both solutions, named X and Y in an order of chance. Returns the votes (a, b or None) and
+        the findings per solution."""
+        jobs, boxes = [], []
+        for j in (0, 1):
+            names = dict(zip("XY", random.sample(sorted(dirs), 2)))
+            box = self.blind_copy(f"juror_{j + 1}")
+            for label, x in names.items():
+                shutil.copytree(dirs[x], box / label, ignore=self.ws_ignore(".mihenk"))
+            boxes.append((box, names))
+            tests = "\n".join(f"- {c}" for _, c in self.collect_tests(self.work))
+            jobs.append((self.ask_verdict, {
+                "words": ("X", "Y", "TIE"), "role": "juror", "workdir": box, "title": f"juror {j + 1} round {n + 1}",
+                "message": f"Two solutions of the task: X/ and Y/ (full project copies; the files that differ: "
+                           f"{', '.join(self.cfg['editable'])}). Both fail equally many rules of the tests.\n"
+                           f"Test commands, to be run inside X/ or Y/:\n{tests}", **self.seat("juror", j)}))
+        outs = self.parallel(jobs)
+        votes, findings = [], {x: [] for x in dirs}
+        for out, (box, names) in zip(outs, boxes):
+            v = last_word(out, ("X", "Y", "TIE"))
+            votes.append(names.get(v))
+            f = box / "findings.md"
+            for label, text in re.findall(r"^[^\w\n]*([XY]):[ \t]*(\S.*)$", f.read_text(errors="replace") if f.exists()
+                                          else "", re.M):
+                if not re.match(r"(none|no finding|nothing|n/a)\b", text, re.I):
+                    findings[names[label]].append(text.strip())
+            shutil.rmtree(box, ignore_errors=True)
+        self.note_pair("juror", f"choice {n + 1}", [v or "TIE" for v in votes])
+        self.log(f"jury: {votes[0] or 'tie'} / {votes[1] or 'tie'}; findings " + ", ".join(
+            f"{x}: {len(t)}" for x, t in findings.items()), findings=findings)
+        self.vote_log.append(f"choice round {n + 1}: the jurors name {votes[0] or 'neither'} / {votes[1] or 'neither'}")
+        return votes, findings
+
+    def improve(self, dirs, findings):
+        """Each author improves its own solution. Returns False if there was nothing to work on."""
+        jobs = []
+        for x, d in dirs.items():
+            fails = self.score(d)[2]
+            if findings[x] or fails:
+                jobs.append((self.improve_solver, {"name": x, "d": d, "fails": fails, "findings": findings[x]}))
+        if not jobs:
+            return False
+        self.parallel(jobs)
+        return True
+
+    def improve_solver(self, name, d, fails, findings, slot=0):
+        """One improvement of a solution by its author; undone if any test result gets worse."""
+        old = {f: (d / f).read_bytes() for f in self.cfg["editable"]}
+        rules, failing = {k for k, _ in fails}, self.rank(d)[0][1]
+        tests = "\n".join(f"- {c}" for _, c in self.collect_tests(self.work))
+        claims = "\n".join(f"- {t}" for t in findings) or "- none"
+        shown = "\n\n".join(t[-1500:] for _, t in fails[:6]) or "none"
+        self.call("solver", d,
+                  f"Improve your solution in {', '.join(self.cfg['editable'])}.\nReviewers who read it claim:\n{claims}\n"
+                  f"These are claims, not facts: check each one against the specification, reproduce it with a small "
+                  f"program, and change the code only where the claim is true.\nFailing tests:\n{shown}\n\n"
+                  f"Do not change any test file. Every test command must still give at least its present result:\n{tests}",
+                  f"solver {name} improvement", level=ROLE_START["solver"], slot=slot,
+                  **self.seat("solver", "ab".find(name)))
+        self.copy_tests_to(d)
+        new = {k for k, _ in self.score(d)[2]}
+        if new - rules or self.rank(d)[0][1] > failing:
+            for f, data in old.items():
+                (d / f).write_bytes(data)
+            self.log(f"solver {name}: the improvement made a test worse; undone")
+        else:
+            changed = any((d / f).read_bytes() != data for f, data in old.items())
+            self.log(f"solver {name}: {'improved' if changed else 'unchanged'}, failing rules {len(rules)} -> {len(new)}")
+
+    def model_cmd(self, model=None, file=None):
         """The test command with the editable source replaced by a model (the tester's, by default).
         Set "model_template" in mihenk.json ({file}, {bin}, {model}) when the test command does not name the
         source file, for example when it calls make."""
         model = model or self.cfg["model_file"]
-        f = self.cfg["tester_file"]
+        f = file or self.cfg["tester_file"]
         if self.cfg.get("model_template"):
             return self.cfg["model_template"].format(file=f, bin=Path(f).stem, model=model)
         cmd, src = self.test_cmd(f), self.cfg["editable"][0]
@@ -1724,6 +2080,78 @@ class Run:
             (self.dir / "private" / m2).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(d / m2, self.dir / "private" / m2)
 
+    def run_second_tester(self, slot=0, seat=1):
+        """The second model's own test and model of the specification, written without seeing the first model's files
+        or any solution. The test counts only if it passes on its own model; a model that only passes the basic test
+        still votes. The files wait in private/ until every independent job is done."""
+        d, (m2, f, h) = self.dir / "modeler", (self.cfg["model2_file"], self.cross_file, self.harness2_file)
+        cmd = self.model_cmd(m2, f)
+        msg = (f"Write the test into `{f}`, the harness into `{h}` (the test includes it) and the reference model into "
+               f"`{m2}`. Write the coverage map to `.mihenk/coverage.md`.\n"
+               f"The test is built and run against the solution with: {self.test_cmd(f)}\n"
+               f"Prove it against your model with: {cmd}" + self.ambiguity_note("tester"))
+        key = self.key_base("mihenk-tester.md", msg, seat)
+        self.hash_files(key, self.project)
+        cache = self.cache_root / f"tester2-{key.hexdigest()[:16]}"
+        files = [m2, f, h]
+        if self.use_cache and (cache / f).exists():
+            self.cache_copy(files, cache, d)
+            self.log(f"second tester reused from cache {cache.name}")
+        else:
+            lvl, kw = ROLE_START["tester"], self.seat("tester", seat)
+            self.call("tester", d, msg, "tester 2", level=lvl, slot=slot, **kw)
+            ok, out = self.cross_proof(d)
+            for n in (1, 2):
+                if ok or self.minutes_left() < 10:
+                    break
+                self.log(f"the second test does not pass on its own model; back to its tester ({n}/2)")
+                self.call("tester", d, f"Your test does not build or does not pass on your own model. Fix the test, the "
+                          f"harness or the model until it does; finish any part you left unfinished.\nCommand: {cmd}\n"
+                          f"Output (last lines):\n{out[-8000:]}", f"tester 2 fix {n}", level=lvl, slot=slot, **kw)
+                ok, out = self.cross_proof(d)
+            if ok:
+                cache.mkdir(parents=True, exist_ok=True)
+                self.cache_copy(files, d, cache)
+            else:
+                self.log("WARNING: the second test is not proven on its own model; the run goes on without it")
+                (d / f).unlink(missing_ok=True)
+                if not self.model2_builds(d):
+                    (d / m2).unlink(missing_ok=True)
+        self.cache_copy(files, d, self.dir / "private")
+
+    def cross_proof(self, d):
+        """Does the second test pass on the second model? Checked in a copy."""
+        if not ((d / self.cross_file).exists() and (d / self.cfg["model2_file"]).exists()):
+            return False, "the test file or the model file is missing"
+        box = self.dir / "cross_check"
+        shutil.rmtree(box, ignore_errors=True)
+        shutil.copytree(d, box, ignore=self.ws_ignore())
+        try:
+            p = run_cmd(self.model_cmd(self.cfg["model2_file"], self.cross_file), cwd=box,
+                        timeout=self.cfg["test_timeout"])
+            out, code = p.stdout + p.stderr, p.returncode
+        except subprocess.TimeoutExpired:
+            out, code = f"timeout after {self.cfg['test_timeout']} s", 124
+        finally:
+            shutil.rmtree(box, ignore_errors=True)
+        pm = PASSED.findall(out)
+        ok = code == 0 and bool(pm) and int(pm[-1][1]) > 0 and not FAILED.search(out)
+        if ok:
+            self.known_totals[self.cross_test] = int(pm[-1][1])
+        self.log(f"second test on its own model: exit {code}, {pm[-1] if pm else 'no PASSED line'}"
+                 f"{'' if ok else ' -> NOT PROVEN'}")
+        return ok, out
+
+    def install_cross_test(self):
+        """The second test joins the first one; from now on every test runs on every solution."""
+        src = self.dir / "private"
+        if not (src / self.cross_file).exists():
+            return
+        files = [f for f in (self.cross_file, self.harness2_file) if (src / f).exists()]
+        self.cache_copy(files, src, self.work)
+        git(self.work, "add", "-f", "--", *files)
+        git(self.work, "commit", "-qm", "mihenk: second test")
+
     def model2_check(self, d):
         m2, ed = d / self.cfg["model2_file"], self.cfg["editable"][0]
         if not m2.exists():
@@ -1785,19 +2213,29 @@ class Run:
         if not impls:
             return
         test = [("tester", self.test_cmd(tf))]
+        if (self.work / self.cross_file).exists():
+            # the second test is checked the same way: there the first model's reference model votes
+            test.append((self.cross_test, self.test_cmd(self.cross_file)))
+            impls.append(("model1", model))
         failing = {}
         impl_dirs = []
         for label, src in impls:
             d = self.impl_dir(label, src)
             impl_dirs.append(d)
-            for k, t in self.score(d, test)[2]:
-                if k.startswith("tester:"):
-                    failing.setdefault(k, []).append((label, d, t))
-        need = 1 if len(impls) == 1 else 2
-        suspicious = [k for k, v in failing.items() if len(v) >= need]
-        self.log(f"vote of {len(impls)} implementations: {len(suspicious)} suspicious rule(s)",
+            own_test = {"model1": "tester", "model2": self.cross_test}.get(label)   # a model does not vote on its own test
+            for k, t in self.score(d, [x for x in test if x[0] != own_test])[2]:
+                failing.setdefault(k, []).append((label, d, t))
+        voters = len(impls) - (1 if len(test) > 1 else 0)
+        need = 1 if voters == 1 else 2
+        suspicious = [k for k, v in failing.items() if ":" in k and len(v) >= need]
+        self.log(f"vote of {voters} implementations: {len(suspicious)} suspicious rule(s)",
                  failing={k: [x[0] for x in v] for k, v in failing.items()})
         own = self.impl_dir("tester model", model)
+        if self.plan.get("pair"):
+            own2 = self.impl_dir("second model", m2) if len(test) > 1 else own
+            self.vote_batch(suspicious, failing, {"tester": own, self.cross_test: own2}, impl_dirs,
+                            limit * len(test))
+            return
         settled = 0
         t_vote = time.time()
         cap = float(self.cfg.get("vote_max_minutes", 120))
@@ -1811,22 +2249,55 @@ class Run:
             label, d, text = failing[key][0]
             self.validated.add(key)
             result, report = self.settle(key, text, own, d)
-            self.log(f"{key}: settled against {label}: test {result}")
-            if result == "right":
-                self.vote_log.append(f"{key}: kept (test right vs {label})")
-                continue
-            if result == "wrong" and self.tester_fix(key, text, tf, report):
+            if self.apply_vote(key, text, label, result, report, impl_dirs):
                 own = self.impl_dir("tester model", model)   # the fix may have changed the model
-                for other_d in impl_dirs:
-                    self.copy_tests_to(other_d)              # keep all vote copies on the current test/harness
-                self.vote_log.append(f"{key}: fixed by tester (was wrong vs {label})")
-                continue
-            self.disputed.add(key)
-            self.vote_log.append(f"{key}: excluded ({result} vs {label})")
-            self.log(f"{key}: excluded from the gate ({result})")
         if settled < len(suspicious):
             self.log(f"vote: {len(suspicious) - settled} suspicious rule(s) not settled; they stay in the gate",
                      keys=suspicious[settled:])
+
+    def apply_vote(self, key, text, label, result, report, impl_dirs):
+        """Act on one settled check. Returns True if the tester changed the test."""
+        self.log(f"{key}: settled against {label}: test {result}")
+        if result == "right":
+            self.vote_log.append(f"{key}: kept (test right vs {label})")
+            return False
+        if result == "wrong" and key.startswith("tester:") \
+                and self.tester_fix(key, text, self.cfg["tester_file"], report):
+            for other_d in impl_dirs:
+                self.copy_tests_to(other_d)              # keep all vote copies on the current test/harness
+            self.vote_log.append(f"{key}: fixed by tester (was wrong vs {label})")
+            return True
+        self.disputed.add(key)
+        self.vote_log.append(f"{key}: excluded ({result} vs {label})")
+        self.log(f"{key}: excluded from the gate ({result})")
+        return False
+
+    def vote_batch(self, suspicious, failing, own, impl_dirs, limit):
+        """The vote with judges on two models: first every probe, then every arbiter, then the fixes. Asked rule by
+        rule, each question would swap the model twice."""
+        tests = {"tester": self.test_cmd(self.cfg["tester_file"]), self.cross_test: self.test_cmd(self.cross_file)}
+        keys = suspicious[:limit] if self.minutes_left() >= 30 else []
+        end = time.time() + 60 * float(self.cfg.get("vote_max_minutes", 120))
+        found = self.parallel([(self.settle_probe, {"key": k, "text": failing[k][0][2],
+                                                    "model_dir": own[k.split(":")[0]],
+                                                    "other_dir": failing[k][0][1], "box": f"settle_{n}", "end": end})
+                               for n, k in enumerate(keys)])
+        left = [k for k, f in zip(keys, found) if f == "skipped"] + suspicious[len(keys):]
+        asked = [(k, f) for k, f in zip(keys, found) if f != "skipped"]
+        verdicts = iter(self.arbitrate_all([f for _, f in asked if f]))
+        fixed = False
+        for key, f in asked:
+            label, d, text = failing[key][0]
+            self.validated.add(key)
+            result, report = self.settle_verdict(f, next(verdicts), key) if f else ("undecided", "")
+            if fixed and result == "wrong" and key not in dict(
+                    self.score(d, [(key.split(":")[0], tests[key.split(":")[0]])])[2]):
+                self.log(f"{key}: gone after an earlier fix of the test")
+                self.vote_log.append(f"{key}: gone after an earlier fix of the test")
+                continue
+            fixed = self.apply_vote(key, text, label, result, report, impl_dirs) or fixed
+        if left:
+            self.log(f"vote: {len(left)} suspicious rule(s) not settled; they stay in the gate", keys=left)
 
     def hide_model(self):
         """The model leaves the project, so that no solver can copy it."""
@@ -1835,6 +2306,18 @@ class Run:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(m), str(dst))
 
+    def ask_verdict(self, words, role, workdir, message, title, **kw):
+        """Call a judging role and make sure it decides: an answer without one of the words is asked for once more.
+        Without this a judge that only forgot its last line counts as a disagreement, and a right check is dropped."""
+        out = self.call(role, workdir, message, title, **kw)
+        if last_word(out, words) or self.minutes_left() < 5:
+            return out
+        self.log(f"{title}: no verdict in the answer; asked once more")
+        again = self.call(role, workdir, f"{message}\n\nAn earlier answer to this job ended without a verdict. The last "
+                          f"line of your answer must be exactly one of these words, alone: {', '.join(words)}.",
+                          f"{title} again", **kw)
+        return again if last_word(again, words) else out
+
     def judge(self, key, text, file, note=""):
         """Two independent referees. 'right' or 'wrong' when they agree, 'split' when they do not:
         one referee judged the same check right in one run and wrong in another."""
@@ -1842,8 +2325,10 @@ class Run:
         # each referee works in its own copy: both write scratch programs, and the copy holds no solution source
         boxes = [self.blind_copy(f"referee_{n}") for n in ("1", "2")]
         try:
-            outs = self.parallel([(self.call, {"role": "referee", "workdir": b, "message": msg,
-                                               "title": f"referee {key} ({n})"}) for n, b in zip(("1", "2"), boxes)])
+            outs = self.parallel([(self.ask_verdict, {"words": ("TEST_WRONG", "TEST_RIGHT"),
+                                               "role": "referee", "workdir": b, "message": msg,
+                                               "title": f"referee {key} ({n})",
+                                               **self.seat("referee", int(n) - 1)}) for n, b in zip(("1", "2"), boxes)])
         finally:
             for b in boxes:
                 shutil.rmtree(b, ignore_errors=True)
@@ -1851,6 +2336,7 @@ class Run:
         result = ("wrong" if verdicts == ["TEST_WRONG"] * 2 else
                   "right" if verdicts == ["TEST_RIGHT"] * 2 else "split")
         self.log(f"referees on {key}: {verdicts[0]} / {verdicts[1]} -> {result}")
+        self.note_pair("referee", key, verdicts)
         report = next((o for o, v in zip(outs, verdicts) if v == "TEST_WRONG"), outs[0] or "")
         return result, report
 
@@ -1957,22 +2443,88 @@ class Run:
             return []
         return [k for k, t in new if self.validate(k, t)]
 
-    def validate(self, key, text):
+    def recheck(self, key, text, report, patch=""):
+        """Someone who read the code shows a defect in the failing check: the referees judge it again with that
+        evidence, once per check, even if it was judged right before. Returns True if the check is settled, so
+        that no worker has to satisfy it."""
+        m = TEST_DEFECT.search(report or "")
+        test, _, rule = key.partition(":")
+        is_test = test == "tester" or any(p.stem == test for p in self.work.glob(self.cfg["breaker_glob"]))
+        if not (m and rule and is_test) or key in self.rechecked or self.minutes_left() < 15:
+            return False
+        self.rechecked.add(key)
+        self.log(f"{key}: a test defect is reported; the referees judge the check again")
+        evidence = report[m.start():m.start() + 4000] + (f"\n\nChange proposed to the test:\n{patch[:4000]}" if patch else "")
+        return not self.validate(key, text, evidence)
+
+    def repair_test(self, key, text, file, report):
+        """The tester repairs a defect two referees confirmed. A repair that makes the test weaker is undone: it must
+        pass on the tester's model, keep its number of checks and keep the fault helpers working."""
+        head = git(self.work, "rev-parse", "HEAD").strip()
+        hidden = self.dir / "private" / self.cfg["model_file"]
+        backup = hidden.read_bytes() if hidden.exists() else None
+        totals = dict(self.known_totals)
+        checks = None
+        if backup is not None:
+            shutil.copy(hidden, self.work / self.cfg["model_file"])
+            checks = self.known_totals.get("tester") if self.model_check()[0] else None
+            self.hide_model()
+        dead = self.dead_faults([self.work])
+        if not self.tester_fix(key, text, file, report,
+                               job="Two referees confirmed that this check fails because of a defect in the test itself "
+                                   "(its setup, its model or its expected value), not in the solution. Repair that "
+                                   "defect, and the same mistake wherever else it occurs in the test. Remove or weaken "
+                                   "no check:"):
+            return False
+        now_dead = self.dead_faults([self.work])
+        why = None
+        if checks and self.known_totals.get("tester", 0) < MIN_CHECKS_KEPT * checks:
+            why = f"it runs {self.known_totals.get('tester', 0)} checks instead of {checks}"
+        elif dead is not None and (now_dead is None or set(now_dead) - set(dead)):
+            why = "its fault helpers no longer cause faults"
+        if why:
+            git(self.work, "reset", "-q", "--hard", head)
+            if backup is not None:
+                hidden.write_bytes(backup)
+            self.known_totals = totals
+            self.log(f"the repair of {key} makes the test weaker ({why}); undone")
+            return False
+        return True
+
+    def validate(self, key, text, evidence=""):
         """Is a failing check right? Two referees must agree. A wrong tester check goes back to the tester;
-        a wrong breaker test is removed; a split verdict excludes the check from the gate."""
+        a wrong breaker test is removed; a split verdict excludes the check from the gate. evidence: a reported
+        defect of the test, judged even if the check was judged before; then a split verdict keeps the check."""
         test = key.split(":")[0]
-        if key in self.validated or test in self.disputed:
+        if not evidence and key in self.validated or test in self.disputed:
             return key not in self.disputed and test not in self.disputed
         self.validated.add(key)
         file = self.cfg["tester_file"] if test == "tester" else next(
             (str(p.relative_to(self.work)) for p in self.work.glob(self.cfg["breaker_glob"]) if p.stem == test), test)
-        result, report = self.judge(key, text, file)
+        note = ("A developer who read the code claims that the test itself is defective. This is a claim, not a fact, and "
+                "the developer gains if the check goes away. Follow the setup from its start: does every call that "
+                "changes the code under test also change the test's own model, and can one correct implementation "
+                "pass this check together with the checks before and after it? If the setup is defective, the test is "
+                f"wrong even if its expected value looks plausible.\nClaim:\n{evidence}" if evidence else "")
+        result, report = self.judge(key, text, file, note) if note else self.judge(key, text, file)
         if result == "right":
             return True
+        if result == "split" and evidence:
+            self.log(f"{key}: the referees disagree about the reported defect; the check stays")
+            return True
         if result == "split":
-            self.disputed.add(key if test == "tester" else test)
+            self.disputed.add(key if test in ("tester", self.cross_test) and ":" in key else test)
             self.log(f"{key}: the referees disagree; excluded from the gate")
             return False
+        if test == "tester" and evidence:
+            if not self.repair_test(key, text, file, f"{report}\n\nReported defect:\n{evidence}"):
+                self.disputed.add(key)
+                self.vote_log.append(f"{key}: excluded (defective test, repair failed)")
+                self.log(f"{key}: excluded from the gate (defective test, not repaired)")
+                return False
+            self.vote_log.append(f"{key}: test repaired after a reported defect")
+            self.attempts[key] = 0       # the earlier attempts worked against a defective check
+            return key in dict(self.score(self.work)[2])
         if test == "tester":
             if not self.tester_fix(key, text, file, report):
                 self.disputed.add(key)
@@ -1994,6 +2546,9 @@ class Run:
                 self.disputed.add(key)
                 self.log(f"{key} still fails after the tester fix ({again}); excluded from the gate")
             return False
+        elif test == self.cross_test and ":" in key:
+            self.disputed.add(key)       # one wrong check of a whole test suite: the rest of it stays
+            self.log(f"{key}: wrong check of the second test; excluded from the gate")
         else:
             git(self.work, "rm", "-q", "-f", file)
             git(self.work, "commit", "-qm", f"mihenk: remove wrong breaker test {file}")
@@ -2005,7 +2560,7 @@ class Run:
     def probe_lines(r):
         return (r.stdout if r.stdout.strip() else r.stderr).splitlines()
 
-    def probe_diff(self, name, dir_a, dir_b, focus="", marker=None):
+    def probe_diff(self, name, dir_a, dir_b, focus="", marker=None, **kw):
         """The distinguisher writes a probe whose output differs between two implementations (full project
         copies). With a marker, only output lines starting with it are compared. Returns (box, probe,
         line index in A's output, line A, line B, outputs) or None."""
@@ -2020,7 +2575,7 @@ class Run:
                   f"Solutions: cand_a/ and cand_b/ (full project copies; the files that differ: "
                   f"{', '.join(self.cfg['editable'])}). Write your probe as `{probe}` in the current directory.\n"
                   f"Build and run it against A: {build['a']}\nAgainst B: {build['b']}" + (f"\n\n{focus}" if focus else ""),
-                  f"distinguisher {name}")
+                  f"distinguisher {name}", **kw)
         if not (box / probe).exists():
             self.log("distinguisher wrote no probe")
             return None
@@ -2049,16 +2604,16 @@ class Run:
             return None
         return (box, probe) + diff + (outs,)
 
-    def arbitrate(self, box, probe, i, x, y, outs, name="arbiter", slot=0):
+    def arbitrate(self, box, probe, i, x, y, outs, name="arbiter", slot=0, **kw):
         """One concrete question: which of two output lines does the specification require? The arbiter works
         in a copy without the solution source, removed with its scratch files afterwards."""
         seat = self.blind_copy(name)
         shutil.copy(box / probe, seat / probe)
         try:
-            verdict = self.call("arbiter", seat,
-                                f"Probe source: {probe}\nFirst differing output line (line {i + 1}):\nA: {x}\nB: {y}\n"
-                                f"Output of A up to there:\n" + "\n".join(outs["a"][max(0, i - 40):i + 1]),
-                                name, slot=slot)
+            verdict = self.ask_verdict(("A", "B", "NEITHER", "OPEN"), "arbiter", seat,
+                                       f"Probe source: {probe}\nFirst differing output line (line {i + 1}):\nA: {x}\n"
+                                       f"B: {y}\nOutput of A up to there:\n"
+                                       + "\n".join(outs["a"][max(0, i - 40):i + 1]), name, slot=slot, **kw)
         finally:
             shutil.rmtree(seat, ignore_errors=True)
         first = last_word(verdict, ("A", "B", "NEITHER", "OPEN"))
@@ -2066,18 +2621,39 @@ class Run:
         return first, verdict
 
     def arbitrate_pair(self, box, probe, i, x, y, outs):
-        return self.parallel([(self.arbitrate, {"box": box, "probe": probe, "i": i, "x": x, "y": y,
-                                                "outs": outs, "name": f"arbiter_{n}"}) for n in ("1", "2")])
+        return self.arbitrate_all([(box, probe, i, x, y, outs)], names=lambda q, n: f"arbiter_{n}")[0]
+
+    def arbitrate_all(self, questions, names=lambda q, n: f"arbiter_{q}_{n}"):
+        """Two arbiters for each question (what probe_diff returns), all at the same time. Returns one pair per
+        question. With a model for each member of a pair, the model changes once for all questions."""
+        outs = self.parallel([(self.arbitrate, {"box": box, "probe": probe, "i": i, "x": x, "y": y, "outs": o,
+                                                "name": names(q, n + 1), **self.seat("arbiter", n)})
+                              for q, (box, probe, i, x, y, o) in enumerate(questions, 1) for n in (0, 1)])
+        return [outs[k:k + 2] for k in range(0, len(outs), 2)]
 
     def distinguish(self, kept):
         """S*-style: ask for a probe whose output differs between the two solutions; two arbiters decide
         which output the specification requires. A wrong kept solution gets the scenario as a bug."""
         found = self.probe_diff("distinguish", self.dir / "sol_a", self.dir / "sol_b")
-        if not found:
-            return
+        if found:
+            self.conclude_solutions(kept, found, self.arbitrate_pair(*found))
+
+    def cross_check(self, kept, solutions, model):
+        """Both cross-checks of the kept solution with their probes first and their arbiters together."""
+        jobs = []
+        if solutions:
+            found = self.probe_diff("distinguish", self.dir / "sol_a", self.dir / "sol_b")
+            jobs += [(found, lambda f, pairs: self.conclude_solutions(kept, f, pairs))] if found else []
+        if model:
+            found = self.model_probe()
+            jobs += [(found, self.conclude_model)] if found else []
+        for (found, conclude), pairs in zip(jobs, self.arbitrate_all([f for f, _ in jobs])):
+            conclude(found, pairs)
+
+    def conclude_solutions(self, kept, found, pairs):
         box, probe, i, x, y, outs = found
-        pairs = self.arbitrate_pair(box, probe, i, x, y, outs)
         verdicts = [v for v, _ in pairs]
+        self.note_pair("arbiter", "solver a vs solver b", verdicts)
         if verdicts[0] != verdicts[1] or verdicts[0] not in ("A", "B", "NEITHER"):
             return
         first = verdicts[0]
@@ -2097,24 +2673,29 @@ class Run:
                                          f"Probe source ({probe}):\n{probe_src[:8000]}"))
 
     def distinguish_model(self):
+        found = self.model_probe()
+        if found:
+            self.conclude_model(found, self.arbitrate_pair(*found))
+
+    def model_probe(self):
         """Cross-check the kept solution against the modeler's independent model on normal, in-capacity
         functional behaviour (no fault injection or overflow), so shared solver/tester misreadings surface."""
         m2 = self.dir / "private" / self.cfg["model2_file"]
         if not m2.exists():
-            return
+            return None
         mdir = self.impl_dir("model2_probe", m2)
         focus = ("Compare normal functional behaviour within the specification's stated limits (no hardware fault "
                  "injection and no exceeding capacity): active stateful modes/lifecycles interacting with other "
                  "operations, boundary arguments, ordering, and error codes.")
         try:
-            found = self.probe_diff("distinguish_model", self.work, mdir, focus=focus)
+            return self.probe_diff("distinguish_model", self.work, mdir, focus=focus)
         finally:
             shutil.rmtree(mdir, ignore_errors=True)
-        if not found:
-            return
+
+    def conclude_model(self, found, pairs):
         box, probe, i, x, y, outs = found
-        pairs = self.arbitrate_pair(box, probe, i, x, y, outs)
         verdicts = [v for v, _ in pairs]
+        self.note_pair("arbiter", "solution vs independent model", verdicts)
         verdict = next((rep for v, rep in pairs if v in ("B", "NEITHER")), pairs[0][1] or "")
         if verdicts in (["B", "B"], ["NEITHER", "NEITHER"]):
             key = f"probe:model_{i + 1}"
@@ -2133,19 +2714,29 @@ class Run:
         asking a referee to read the whole test, the distinguisher turns the disagreement into one concrete
         scenario and two independent arbiters decide which output the specification requires.
         Returns ('right' | 'wrong' | 'undecided', report)."""
+        found = self.settle_probe(key, text, model_dir, other_dir)
+        if not found:
+            return "undecided", ""
+        return self.settle_verdict(found, self.arbitrate_pair(*found), key)
+
+    def settle_probe(self, key, text, model_dir, other_dir, box="settle", end=None, **kw):
+        """The scenario for settle, as probe_diff returns it. "skipped" when the vote's time (end) is used up."""
+        if end is not None and time.time() >= end:
+            return "skipped"
         line = re.search(r"line=(\d+)", text)
-        where = f" at line {line.group(1)} of `{self.cfg['tester_file']}`" if line else f" in `{self.cfg['tester_file']}`"
+        file = self.cross_file if key.startswith(self.cross_test + ":") else self.cfg["tester_file"]
+        where = f" at line {line.group(1)} of `{file}`" if line else f" in `{file}`"
         focus = (f"Reduce this test check to a short scenario. It passes on A and fails on B:\n{text[-2000:]}\n"
                  f"The check is{where}. Start from the test's own setup before that check, keep only the steps the "
                  f"check needs, and print the value the check looks at on one line starting with `CHECK:`. "
                  f"That CHECK line must differ between A and B, because the check passes on A and fails on B. "
                  f"Only CHECK lines are compared.")
-        found = self.probe_diff("settle", model_dir, other_dir, focus, marker="CHECK:")
-        if not found:
-            return "undecided", ""
+        return self.probe_diff(box, model_dir, other_dir, focus, marker="CHECK:", **kw)
+
+    def settle_verdict(self, found, pairs, key):
         box, probe, i, x, y, outs = found
-        pairs = self.arbitrate_pair(box, probe, i, x, y, outs)
         verdicts = [v for v, _ in pairs]
+        self.note_pair("arbiter", key, verdicts)
         # A is the tester's model: both arbiters must agree. Missing/timeout output (None) or disagreement -> undecided.
         if verdicts == ["A", "A"]:
             result = "right"
@@ -2179,7 +2770,13 @@ class Run:
         if left:
             self.log(f"removed {len(left)} scratch file(s) left in the workspace: {left[:5]}")
         if n == 2 and self.plan.get("architect", True):
-            self.run_architect(key, text, tests_txt)
+            found = self.run_architect(key, text, tests_txt)
+            if self.recheck(key, text, found):
+                self.attempts.pop(key, None)
+                design.unlink(missing_ok=True)
+                handoff_file.unlink(missing_ok=True)
+                return
+            n = self.attempts.get(key, n)       # 0 if the check was repaired and still fails
         if n >= 4:
             self.stuck.add(key)
             design.unlink(missing_ok=True)
@@ -2216,7 +2813,10 @@ class Run:
         job = (f"Fix this bug.{extra}\n{text}{special}\n\n"
                f"Finish criterion: the failure above no longer appears.\n"
                f"Also run every test command, nothing else may break:\n{tests_txt}")
-        report = self.call("worker", self.work, job, f"worker {key} #{n + 1}", level=self.assess("worker", job, key))
+        # the attempt after the architect goes to the other model: what one model cannot do, the other may
+        seat = self.seat("worker", 1 if n == 2 else 0)
+        report = self.call("worker", self.work, job, f"worker {key} #{n + 1}",
+                           level=self.assess("worker", job, key, **seat), **seat)
         if (self.last_call_failed and self.net_errors < 3
                 and not git(self.work, "status", "--porcelain", "--", *self.cfg["editable"]).strip()):
             self.net_errors += 1
@@ -2224,6 +2824,7 @@ class Run:
             self.log(f"worker {key}: no answer from the model; not counted as an attempt")
             return
         self.attempts[key] = n + 1
+        patch = git(self.work, "diff", "HEAD", "--", *self.protected()) if TEST_DEFECT.search(report or "") else ""
         # only the editable files are the worker's to change: tests, harness, interface and simulator stay
         bad = self.revert_tracked(keep=self.cfg["editable"]) + self.remove_new_tests()
         if bad:
@@ -2260,6 +2861,11 @@ class Run:
             git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
             self.log(f"reverted: failing checks {before} -> {after}" + (" (regression)" if new_rules else ""))
             self.raise_level(key, role="worker")
+        if self.recheck(key, text, report, patch):
+            self.attempts.pop(key, None)
+            design.unlink(missing_ok=True)
+            handoff_file.unlink(missing_ok=True)
+            return
         if not key.startswith("perf:") \
                 and re.search(r"contradict|not required by the spec|specification does not", report, re.I) \
                 and key not in self.validated and not self.validate(key, text):
@@ -2286,7 +2892,7 @@ class Run:
 
     def remove_new_tests(self):
         """Delete new, uncommitted files that the driver would run as tests."""
-        names = (self.cfg["breaker_glob"], self.cfg["tester_file"], self.cfg["harness_file"])
+        names = (self.cfg["breaker_glob"], self.cfg["tester_file"], self.cfg["harness_file"], self.harness2_file)
         new = [f for f in git(self.work, "ls-files", "--others", "--exclude-standard", "-z").split("\0")
                if f and any(fnmatch.fnmatch(f, n) for n in names)]
         for f in new:
@@ -2300,7 +2906,7 @@ class Run:
         Returns the files deleted."""
         path = path or self.work
         keep = (*self.cfg["editable"], self.cfg["breaker_glob"], self.cfg["tester_file"], self.cfg["harness_file"],
-                self.cfg["model_file"], self.cfg["model2_file"])
+                self.cfg["model_file"], self.cfg["model2_file"], self.harness2_file)
         skip_dirs = {*BUILD_DIRS, *self.cfg.get("exclude_dirs", ())}
         removed = []
         for f in git(path, "ls-files", "--others", "--exclude-standard", "-z").split("\0"):
@@ -2317,7 +2923,7 @@ class Run:
         """The architect works in a full copy of the workspace (with its git history) and only its
         design-change.md comes back. Its edit permission covers only that file, but it has a shell: in run 20261214
         it wrote debug copies with cp and python. If it is stopped before writing the file, the end of its output is
-        saved as a draft so the next worker still gets its analysis."""
+        saved as a draft so the next worker still gets its analysis. Returns its output and its design change."""
         design = self.work / ".mihenk" / "design-change.md"
         seat = self.dir / "architect"
         shutil.rmtree(seat, ignore_errors=True)
@@ -2344,6 +2950,7 @@ class Run:
                 self.log(f"architect {key}: no design change and no output")
         finally:
             shutil.rmtree(seat, ignore_errors=True)
+        return (out or "") + "\n" + (design.read_text(errors="replace") if design.exists() else "")
 
     def extra_resolved(self, key):
         """A bug found without a test counts as fixed only when its finder no longer sees it: the probe prints
@@ -2373,7 +2980,7 @@ class Run:
         return h.read_text(errors="replace")[-8000:] if h.exists() else "(none)"
 
     def protected(self):
-        return [f for f in [self.cfg["tester_file"], self.cfg["harness_file"]]
+        return [f for f in [self.cfg["tester_file"], self.cfg["harness_file"], self.harness2_file]
                 + [str(p.relative_to(self.work)) for p in self.work.glob(self.cfg["breaker_glob"])]
                 if (self.work / f).exists()]
 
@@ -2443,7 +3050,7 @@ class Run:
             (BREAKER_AUDIT + self.ambiguity_note("tester") + "\n" if audit else "")
             + f"Find a violation the current tests miss. Name your test file `{bfile}`.\n{start}{earlier}{use}"
             f"It is built and run with: {self.test_cmd(bfile)}",
-            f"breaker {round_no}", f"mihenk: breaker {round_no}")
+            f"breaker {round_no}", f"mihenk: breaker {round_no}", **self.seat("breaker", round_no - 1))
         if found is None:
             self.log(f"breaker {round_no}: skipped (upstream/network error, not counted as clean)")
             return None
@@ -2464,7 +3071,7 @@ class Run:
                 f"Scratch files still in the project: {', '.join(scratch[:20]) or '(none)'}\n\n"
                 f"End of the earlier output:\n{report[-8000:]}",
                 f"breaker {round_no} follow-up", f"mihenk: breaker {round_no} follow-up",
-                limit=float(self.cfg.get("breaker_rescue_minutes", 15)))
+                limit=float(self.cfg.get("breaker_rescue_minutes", 15)), **self.seat("breaker", round_no - 1))
             found, new = more or [], new | new2
             report += "\n" + report2
         found = found + [k for k in self.harness_defect(round_no, report) if k not in found]
@@ -2475,29 +3082,39 @@ class Run:
                  says_bug=says_bug)
         return bool(found)
 
-    def goal_verdict(self):
+    def goal_verdict(self, claim="", seat=0):
         start = git(self.work, "rev-list", "--max-parents=0", "HEAD").strip()
         full_diff = git(self.work, "diff", start, "--", *self.cfg["editable"])
         diff = full_diff[:40000]
         if len(full_diff) > 40000:
             diff += (f"\n... [diff truncated at 40000 of {len(full_diff)} chars; read "
                      f"{', '.join(self.cfg['editable'])} directly in the workspace to inspect the full code]")
-        out = self.call("checker", self.work, f"The change (diff from the start of this run):\n{diff}", "goal check")
+        out = self.ask_verdict(("DONE", "MISSING"), "checker", self.work,
+                               f"The change (diff from the start of this run):\n{diff}" + claim, "goal check",
+                               **self.seat("checker", seat))
         if self.last_call_failed:
             self.log("goal check: ERROR (upstream/network failure)")
             return "ERROR", out
-        first = last_word(out, ("DONE", "MISSING")) or "DONE"
+        first = last_word(out, ("DONE", "MISSING")) or "NONE"     # no answer is not an approval
         self.log(f"goal check: {first}")
         return first, out
 
     def goal_check(self):
         """Tests pass; a read-only checker compares the change with the task. Returns True if work was added."""
         first, out = self.goal_verdict()
-        if first == "ERROR":
+        if first in ("ERROR", "NONE"):
             return False
         self.goal_checked = True
+        if first == "MISSING" and self.two_models("checker"):
+            second, out2 = self.goal_verdict(
+                f"\n\nAnother checker claims that something is missing. This is a claim, not a fact: check every item "
+                f"against the task and the code, and answer MISSING only for what is really missing.\nClaim:\n{out[-4000:]}", 1)
+            self.note_pair("checker", "goal check", [first, second])
+            if second == "DONE":
+                return False
+            out = out2 if second == "MISSING" else out
         if first == "MISSING":
-            self.extra_bugs.append(("goal", f"A goal check found the task not fully done:\n{out[:4000]}"))
+            self.extra_bugs.append(("goal", f"A goal check found the task not fully done:\n{out[-4000:]}"))
             return True
         return False
 
@@ -2510,6 +3127,14 @@ class Run:
             passed, total, fails = self.score(self.work)
             fails = [(k, t) for k, t in fails if k not in self.stuck]
             self.log(f"score {passed}/{total}, open failures {len(fails)}")
+            while not fails and self.extra_bugs:
+                # an earlier fix often repairs what a probe found too; a worker could only fail to improve it
+                key = self.extra_bugs[0][0]
+                if not (key.startswith("probe:") and key in self.extra_meta and key not in self.attempts
+                        and self.extra_resolved(key)):
+                    break
+                self.log(f"{key}: already fixed by an earlier change")
+                self.extra_bugs.pop(0)
             if not fails and self.extra_bugs:
                 fails = [self.extra_bugs[0]]
             if fails:
@@ -2532,7 +3157,9 @@ class Run:
                     self.save_state("loop")
                     if added:
                         continue
-                self.log("done: all tests pass" + (" and the goal check found nothing missing" if self.goal_checked else ""))
+                end = (f"{len(self.stuck)} failure(s) given up on: {', '.join(sorted(self.stuck))}" if self.stuck
+                       else "all tests pass")
+                self.log(f"done: {end}" + ("; the goal check found nothing missing" if self.goal_checked else ""))
                 return
             brk_frac = max(self.clean_rounds / 2.0, (self.breaker_round - 1) / max_rounds)
             self.set_stage("breaker", 75 + int(17 * min(1.0, brk_frac)),
@@ -2605,7 +3232,8 @@ class Run:
             new_code = self.use_reference_model()
             if new_code:
                 self.prepare_modeler()
-            jobs = ([(self.phase_tester, {})] + ([(self.run_modeler, {})] if new_code else [])
+            second = self.run_second_tester if self.plan.get("cross") else self.run_modeler
+            jobs = ([(self.phase_tester, {})] + ([(second, {})] if new_code else [])
                     + [(self.run_solver, {"name": n, "msg": self.solver_message(n), "level": lvl_s}) for n in names])
             self.set_stage("build-and-test", 10, f"0/{len(jobs)} parallel jobs done")
             self.log(f"tester{', modeler' if new_code else ''} and {len(names)} solver(s) run at the same time")
@@ -2622,7 +3250,7 @@ class Run:
                 self.prepare_modeler()
                 self.phase_tester()
                 self.set_stage("build-and-test", 22, "tester done")
-                self.run_modeler()
+                (self.run_second_tester if self.plan.get("cross") else self.run_modeler)()
                 self.set_stage("build-and-test", 32, "modeler done")
             elif tester:
                 self.phase_tester()
@@ -2645,6 +3273,7 @@ class Run:
         self.log(f"final {p}/{t}, open failures {len(fails)}, stuck {sorted(self.stuck)}")
         self.set_stage("final-report", 97, "writing final report")
         self.final_report(p, t, fails)
+        self.log_models()
         self.set_stage("done", 100, f"final {p}/{t}")
         self.save_state("done")
 
@@ -2674,7 +3303,8 @@ class Run:
               "clean_rounds": self.clean_rounds, "breaker_round": self.breaker_round, "net_errors": self.net_errors,
               "breaker_bugs": sorted(self.breaker_bugs), "breaker_stuck_streak": self.breaker_stuck_streak,
               "breaker_started": self.breaker_started, "breaker_log": self.breaker_log,
-              "resume_notes": self.resume_notes}
+              "resume_notes": self.resume_notes, "rechecked": sorted(self.rechecked), "model_use": self.model_use,
+              "swaps": self.swaps, "swap_seconds": self.swap_seconds, "pair_log": self.pair_log}
         tmp = self.dir / "state.json.tmp"
         tmp.write_text(json.dumps(st, indent=1))
         os.replace(tmp, self.dir / "state.json")
@@ -2722,11 +3352,16 @@ class Run:
         self.stage_name = st.get("stage") or self.stage_name     # or the next checkpoint says "setup"
         self.progress = int(st.get("progress") or 0)
         self.resume_notes = list(st.get("resume_notes", []))
+        self.rechecked = set(st.get("rechecked", []))
+        self.model_use = dict(st.get("model_use", {}))
+        self.swaps = int(st.get("swaps", 0))
+        self.swap_seconds = float(st.get("swap_seconds", 0.0))
+        self.pair_log = list(st.get("pair_log", []))
         known = {"state_version", "mihenk_version", "driver", "phase", "stage", "progress", "elapsed_minutes", "head",
                  "args", "attempts", "stuck", "disputed", "validated", "level", "extra_bugs", "extra_meta",
                  "active_bug", "vote_log", "goal_checked", "worker_calls", "plan", "known_totals", "clean_rounds",
                  "breaker_round", "net_errors", "breaker_bugs", "breaker_stuck_streak", "breaker_started",
-                 "breaker_log", "resume_notes"}
+                 "breaker_log", "resume_notes", "rechecked", "model_use", "swaps", "swap_seconds", "pair_log"}
         unknown = sorted(set(st) - known)
         if unknown:
             self.log(f"WARNING: state.json has fields this driver does not know (ignored): {unknown}")
