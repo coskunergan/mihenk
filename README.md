@@ -108,6 +108,8 @@ Optional settings:
 | `role_models` | none | A model per role, for example `{"modeler": "other/model", "solver": "other/model"}`. With one model for every role the heavy profile's voters share its misreadings of the specification; the run log warns about it. A list gives each member of a pair its own model: `{"arbiter": ["colab/qwen4", "colab/inkling"]}` (also `referee`, and `solver` for a and b). |
 | `second_model` | none | The second model of the `hybrid` profile, for example `"colab/inkling"`; `role_models` overrides single roles. |
 | `cross_break_minutes` | 20 | `hybrid`: time limit of each model's attack on the other one's solution. A test written by then still counts. |
+| `cross_break_checks` | 12 | `hybrid`: failing checks of the cross attack that the referees judge, all in one batch; more stay in the gate unjudged. |
+| `choose_max_minutes` | 120 | `hybrid`: no new improvement round starts after this time. |
 | `improve_rounds` | 2 | `hybrid`: how often both authors improve their solutions when the two models do not choose the same one. |
 | `perf_budget` | none | Seconds a test may take: one number for every test, or `{"tester": 30, "breaker_*": 20}` by test name. A slower test is a failure `perf:<test>` that a worker fixes like any other. |
 | `score_repeat` | 1 | How many times the external scorer (`--score-cmd`) runs after each accepted change; its time is logged. |

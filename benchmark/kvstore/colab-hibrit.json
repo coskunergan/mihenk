@@ -24,5 +24,6 @@
   "context": 262144,
   "context_parallel": 262144,
   "second_model": "colab/inkling",
-  "upstream_wait_minutes": 720
+  "upstream_wait_minutes": 720,
+  "cross_break_minutes": 35
 }

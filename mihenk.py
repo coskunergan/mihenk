@@ -562,6 +562,7 @@ class Run:
         self.pair_log = []         # verdicts of the pairs that two different models judged
         self.upstream_url = None   # the model server's base URL (from the OpenCode config)
         self.aborting = False
+        self.prejudged = {}        # referees' verdicts asked in one batch, until validate uses them
         self.stopping = False      # a signal stopped the run: no role is started again
         self.cache_root = Path.home() / "mihenk-runs" / "cache"
         self.t0 = time.time()
@@ -1879,6 +1880,7 @@ class Run:
                            f"Use the harness `{self.cfg['harness_file']}` and the coverage map `.mihenk/coverage.md`.\n"
                            f"It is built and run with: {self.test_cmd(f)}"}))
         self.parallel(jobs)
+        failed = {}
         for n, (f, box) in files.items():
             if not (box / f).exists():
                 self.log(f"solution {n}: the other model wrote no test against it")
@@ -1894,9 +1896,14 @@ class Run:
                 continue
             git(self.work, "add", "-f", "--", f)
             git(self.work, "commit", "-qm", f"mihenk: test against solution {n}")
-            for k, t in {k: t for fs in fails.values() for k, t in fs}.items():
-                if (self.work / f).exists():
-                    self.validate(k, t)
+            failed[n] = (stem, fails)
+        checks = list({k: t for _, fails in failed.values() for fs in fails.values() for k, t in fs}.items())
+        most = int(self.cfg.get("cross_break_checks", 12))
+        if len(checks) > most:
+            self.log(f"{len(checks) - most} failing check(s) of the cross attack not judged; they stay in the gate",
+                     keys=[k for k, _ in checks[most:]])
+        self.validate_all(checks[:most])
+        for n, (stem, fails) in failed.items():
             left = {m: [k for k, _ in fs if k not in self.disputed and stem not in self.disputed] for m, fs in fails.items()}
             self.log(f"solution {n}: the test of the other model fails on " + ", ".join(
                 f"{m}: {len(ks)} rule(s)" for m, ks in left.items()), fails=left)
@@ -1908,6 +1915,7 @@ class Run:
         reads both solutions without knowing the authors. If the jurors do not name the same one, each author
         improves its own solution from the findings and the choice starts again, "improve_rounds" times at most."""
         rounds = int(self.cfg.get("improve_rounds", 2))
+        t0, cap = time.time(), float(self.cfg.get("choose_max_minutes", 120))
         for n in range(rounds + 1):
             self.set_stage("choose", 53, f"choosing between the two solutions (round {n + 1})")
             ranks = {x: self.rank(d)[0] for x, d in dirs.items()}
@@ -1924,8 +1932,9 @@ class Run:
                 return votes[0]
             if n == rounds:
                 break
-            if self.minutes_left() < 40:
-                self.log(f"no improvement round, only {self.minutes_left():.0f} minutes left")
+            if self.minutes_left() < 40 or (time.time() - t0) / 60 >= cap:
+                self.log(f"no improvement round: {(time.time() - t0) / 60:.0f} minutes used for the choice, "
+                         f"{self.minutes_left():.0f} left")
                 break
             if not self.improve(dirs, findings):
                 self.log(f"neither juror reports a defect; solution {best} kept")
@@ -2330,17 +2339,28 @@ class Run:
     def judge(self, key, text, file, note=""):
         """Two independent referees. 'right' or 'wrong' when they agree, 'split' when they do not:
         one referee judged the same check right in one run and wrong in another."""
-        msg = f"Test file: {file}\nFailing check:\n{text}" + (f"\n\n{note}" if note else "")
+        if not note and key in self.prejudged:
+            return self.prejudged.pop(key)
+        return self.judge_all([(key, text, file, note)])[0]
+
+    def judge_all(self, checks):
+        """judge for several (key, text, file, note): all referees of one model first, then those of the other. Asked
+        one by one, every check would swap the model."""
         # each referee works in its own copy: both write scratch programs, and the copy holds no solution source
-        boxes = [self.blind_copy(f"referee_{n}") for n in ("1", "2")]
+        boxes = [[self.blind_copy(f"referee_{q}_{n}") for n in (1, 2)] for q in range(len(checks))]
         try:
-            outs = self.parallel([(self.ask_verdict, {"words": ("TEST_WRONG", "TEST_RIGHT"),
-                                               "role": "referee", "workdir": b, "message": msg,
-                                               "title": f"referee {key} ({n})",
-                                               **self.seat("referee", int(n) - 1)}) for n, b in zip(("1", "2"), boxes)])
+            outs = self.parallel([(self.ask_verdict, {
+                "words": ("TEST_WRONG", "TEST_RIGHT"), "role": "referee", "workdir": box,
+                "message": f"Test file: {file}\nFailing check:\n{text}" + (f"\n\n{note}" if note else ""),
+                "title": f"referee {key} ({n})", **self.seat("referee", n - 1)})
+                for (key, text, file, note), pair in zip(checks, boxes) for n, box in zip((1, 2), pair)])
         finally:
-            for b in boxes:
-                shutil.rmtree(b, ignore_errors=True)
+            for pair in boxes:
+                for box in pair:
+                    shutil.rmtree(box, ignore_errors=True)
+        return [self.read_referees(c[0], outs[2 * q:2 * q + 2]) for q, c in enumerate(checks)]
+
+    def read_referees(self, key, outs):
         verdicts = [last_word(out, ("TEST_WRONG", "TEST_RIGHT")) or "NONE" for out in outs]
         result = ("wrong" if verdicts == ["TEST_WRONG"] * 2 else
                   "right" if verdicts == ["TEST_RIGHT"] * 2 else "split")
@@ -2450,7 +2470,7 @@ class Run:
             git(self.work, "reset", "-q", "--hard", head)
             self.log("the repaired harness breaks existing tests; repair undone")
             return []
-        return [k for k, t in new if self.validate(k, t)]
+        return self.validate_all(new)
 
     def recheck(self, key, text, report, patch=""):
         """Someone who read the code shows a defect in the failing check: the referees judge it again with that
@@ -2499,6 +2519,21 @@ class Run:
             self.log(f"the repair of {key} makes the test weaker ({why}); undone")
             return False
         return True
+
+    def validate_all(self, fails):
+        """validate for several failing checks. Returns the keys of the right ones. With two judge models the referees
+        are asked about all of them at once; validate then acts on the verdicts one by one."""
+        fails = list(dict(fails).items())
+        if self.plan.get("pair") and len(fails) > 1:
+            files = {"tester": self.cfg["tester_file"],
+                     **{p.stem: str(p.relative_to(self.work)) for p in self.work.glob(self.cfg["breaker_glob"])}}
+            ask = [(k, t, files.get(k.split(":")[0], k.split(":")[0]), "") for k, t in fails
+                   if k not in self.validated and k.split(":")[0] not in self.disputed]
+            self.prejudged = dict(zip([c[0] for c in ask], self.judge_all(ask))) if ask else {}
+        try:
+            return [k for k, t in fails if self.validate(k, t)]
+        finally:
+            self.prejudged = {}
 
     def validate(self, key, text, evidence=""):
         """Is a failing check right? Two referees must agree. A wrong tester check goes back to the tester;
@@ -3036,7 +3071,7 @@ class Run:
         _, _, fails = self.score(self.work)
         stems = {Path(n).stem for n in new}
         found = [(k, t) for k, t in fails if k.split(":")[0] in stems]   # breaker_1 must not match breaker_10
-        return [k for k, t in found if self.validate(k, t)], new, report, ended
+        return self.validate_all(found), new, report, ended
 
     def phase_breaker(self, round_no):
         tpath = Path(self.cfg["tester_file"])

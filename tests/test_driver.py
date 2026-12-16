@@ -2546,6 +2546,27 @@ class Version45Tests(unittest.TestCase):
                 self.assertEqual(roles, ["juror", "juror"])
                 self.assertIn(text, (r.dir / "log.txt").read_text())
 
+    def test_referees_are_asked_in_one_batch_per_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            (r.work / "breaker_xa.sh").write_text("x\n")
+            (r.work / "breaker_xb.sh").write_text("x\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "t")
+            batches = []
+
+            def parallel(jobs):
+                batches.append([(kw["title"], kw["seat"]) for _, kw in jobs])
+                return ["TEST_WRONG" if "breaker_xb" in kw["title"] else "TEST_RIGHT" for _, kw in jobs]
+            r.parallel = parallel
+            right = r.validate_all([("breaker_xa:R1", "a"), ("breaker_xb:R2", "b"), ("breaker_xb:R3", "c")])
+            self.assertEqual(right, ["breaker_xa:R1"])
+            self.assertEqual([len(b) for b in batches], [6], "one batch for all checks")
+            self.assertEqual([s for _, s in batches[0]], [0, 1] * 3)
+            self.assertFalse((r.work / "breaker_xb.sh").exists())
+            self.assertTrue((r.work / "breaker_xa.sh").exists())
+            self.assertEqual(r.prejudged, {})
+
     def test_cross_attack_has_its_own_time_limit(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = self._cross(tmp)
