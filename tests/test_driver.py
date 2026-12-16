@@ -1666,6 +1666,7 @@ class Version41Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp, upstream_wait_minutes=0.01, upstream_poll_seconds=0.1)
             r.deadline = float("inf")
+            r.refresh_upstream = lambda: False
             r.upstream_url = "http://127.0.0.1:9/v1"              # nothing listens on the discard port
             self.assertFalse(r.upstream_ok())
             with self.assertRaises(SystemExit) as cm:
@@ -2697,6 +2698,34 @@ class Version45Tests(unittest.TestCase):
             log = (r.dir / "log.txt").read_text()
             self.assertIn("done: 1 failure(s) given up on: tester:R6", log)
             self.assertNotIn("all tests pass", log)
+
+    def test_evaluate_solvers_keeps_reference_model_cross_check_after_copying_winner(self):
+        big = "".join(f"echo line_{i}\n" for i in range(25))
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            r.deadline = float("inf")
+            r.plan["cross"] = False
+            r.plan["pair"] = True
+            self._pair_dirs(r, big, big)
+            (r.work / "sol.sh").write_text("# stub\n")
+            seen = []
+            r.cross_check = lambda best, has_other, model: seen.append((best, has_other, model))
+            r.evaluate_solvers(["a", "b"])
+            self.assertEqual(seen, [("a", True, True)])
+            self.assertGreater(len((r.work / "sol.sh").read_text().splitlines()), 20)
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.deadline = float("inf")
+            r.plan["modeler"] = True
+            r.plan["solvers"] = 2
+            r.plan["pair"] = False
+            self._pair_dirs(r, big, big)
+            (r.work / "sol.sh").write_text("# stub\n")
+            called = []
+            r.distinguish = lambda best: called.append(("distinguish", best))
+            r.distinguish_model = lambda: called.append(("distinguish_model",))
+            r.evaluate_solvers(["a", "b"])
+            self.assertEqual(called, [("distinguish", "a"), ("distinguish_model",)])
 
 
 if __name__ == "__main__":

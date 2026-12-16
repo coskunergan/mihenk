@@ -807,8 +807,10 @@ class Run:
                     error = ""
                     break
                 except urllib.error.HTTPError as e:
-                    error = f"HTTP {e.code}"
-                    if e.code not in UPSTREAM_DOWN and e.code != 409:    # 409: a request is still running
+                    code = e.code
+                    e.close()
+                    error = f"HTTP {code}"
+                    if code not in UPSTREAM_DOWN and code != 409:    # 409: a request is still running
                         break
                 except (OSError, http.client.HTTPException) as e:
                     error = str(e) or type(e).__name__
@@ -1223,7 +1225,9 @@ class Run:
                     if r.status < 500:
                         return True
             except urllib.error.HTTPError as e:
-                if e.code < 500:
+                code = e.code
+                e.close()
+                if code < 500:
                     return True
             except (OSError, ValueError):
                 continue
@@ -1839,6 +1843,7 @@ class Run:
             self.log(f"solver {name}: {p}/{t_} ({key[1]} failing checks in {key[0]} rules)")
             self.external_score(d, f"solver {name}")
             results.append((key, name, d))
+        use_model = (self.dir / "private" / self.cfg["model2_file"]).exists() or self.use_reference_model()
         key, best_name, best_dir = next((x for x in results if x[1] == chosen), None) or min(results)
         for f in self.cfg["editable"]:
             shutil.copy(best_dir / f, self.work / f)
@@ -1852,12 +1857,12 @@ class Run:
         if self.plan.get("pair"):
             if self.minutes_left() > 30:
                 self.set_stage("cross-check", 55, "cross-checking the kept solution")
-                self.cross_check(best_name, len(names) == 2, self.use_reference_model())
+                self.cross_check(best_name, len(names) == 2, use_model)
             return
         if len(names) == 2 and self.minutes_left() > 30:
             self.set_stage("cross-check", 55, "distinguishing solver a vs solver b")
             self.distinguish(best_name)
-        if self.use_reference_model() and self.minutes_left() > 30:
+        if use_model and self.minutes_left() > 30:
             self.set_stage("cross-check", 58, "cross-checking against independent model")
             self.distinguish_model()
 
@@ -1990,7 +1995,8 @@ class Run:
     def improve_solver(self, name, d, fails, findings, slot=0):
         """One improvement of a solution by its author; undone if any test result gets worse."""
         old = {f: (d / f).read_bytes() for f in self.cfg["editable"]}
-        rules, failing = {k for k, _ in fails}, self.rank(d)[0][1]
+        p0, t0, _ = self.score(d)
+        rules, failing = {k for k, _ in fails}, t0 - p0
         tests = "\n".join(f"- {c}" for _, c in self.collect_tests(self.work))
         claims = "\n".join(f"- {t}" for t in findings) or "- none"
         shown = "\n\n".join(t[-1500:] for _, t in fails[:6]) or "none"
@@ -2002,8 +2008,9 @@ class Run:
                   f"solver {name} improvement", level=ROLE_START["solver"], slot=slot,
                   **self.seat("solver", "ab".find(name)))
         self.copy_tests_to(d)
-        new = {k for k, _ in self.score(d)[2]}
-        if new - rules or self.rank(d)[0][1] > failing:
+        p1, t1, new_fails = self.score(d)
+        new = {k for k, _ in new_fails}
+        if new - rules or (t1 - p1) > failing:
             for f, data in old.items():
                 (d / f).write_bytes(data)
             self.log(f"solver {name}: the improvement made a test worse; undone")
