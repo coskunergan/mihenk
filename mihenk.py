@@ -1909,14 +1909,22 @@ class Run:
         all_checks = {k: t for _, fails in failed.values() for fs in fails.values() for k, t in fs}
         leader_fails = {k for _, fails in failed.values() for k, _ in fails.get(leader, [])} if leader else set(all_checks)
         checks = [(k, t) for k, t in all_checks.items() if k in leader_fails]
-        skipped = len(all_checks) - len(checks)
-        if skipped:
-            self.log(f"cross-break: skipped judging {skipped} check(s) that fail only on the trailing solution")
+        skipped_checks = [(k, t) for k, t in all_checks.items() if k not in leader_fails]
         most = int(self.cfg.get("cross_break_checks", 12))
         if len(checks) > most:
             self.log(f"{len(checks) - most} failing check(s) of the cross attack not judged; they stay in the gate",
                      keys=[k for k, _ in checks[most:]])
         self.validate_all(checks[:most])
+        if leader and skipped_checks:
+            trailer = next(m for m in base_rules if m != leader)
+            leader_added = len({k for _, fails in failed.values() for k, _ in fails.get(leader, [])
+                                if k not in self.disputed and k.split(":")[0] not in self.disputed})
+            if base_rules[leader] + leader_added >= base_rules[trailer]:
+                self.log(f"cross-break: ranking tightened ({base_rules[leader] + leader_added} vs {base_rules[trailer]}); "
+                         f"judging {len(skipped_checks)} trailing check(s)")
+                self.validate_all(skipped_checks[:most])
+            else:
+                self.log(f"cross-break: skipped judging {len(skipped_checks)} check(s) that fail only on the trailing solution")
         for n, (stem, fails) in failed.items():
             left = {m: [k for k, _ in fs if k not in self.disputed and stem not in self.disputed] for m, fs in fails.items()}
             self.log(f"solution {n}: the test of the other model fails on " + ", ".join(
@@ -2572,8 +2580,12 @@ class Run:
         if result == "split" and evidence:
             self.log(f"{key}: the referees disagree about the reported defect; the check stays")
             return True
+        multi_rule = (":" in key and (
+            test in ("tester", self.cross_test)
+            or any(k.startswith(test + ":") and k != key and k not in self.disputed for k in self.validated)
+            or any(k.startswith(test + ":") and k != key and v[0] == "right" for k, v in self.prejudged.items())))
         if result == "split":
-            self.disputed.add(key if test in ("tester", self.cross_test) and ":" in key else test)
+            self.disputed.add(key if multi_rule else test)
             self.log(f"{key}: the referees disagree; excluded from the gate")
             return False
         if test == "tester" and evidence:
@@ -2606,9 +2618,7 @@ class Run:
                 self.disputed.add(key)
                 self.log(f"{key} still fails after the tester fix ({again}); excluded from the gate")
             return False
-        elif (test == self.cross_test
-              or any(k.startswith(test + ":") and k != key and k not in self.disputed for k in self.validated)
-              or any(k.startswith(test + ":") and k != key and v[0] == "right" for k, v in self.prejudged.items())) and ":" in key:
+        elif multi_rule:
             self.disputed.add(key)       # one wrong check of a multi-check test: the rest of it stays
             self.log(f"{key}: wrong check of {test}; excluded from the gate")
         else:

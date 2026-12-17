@@ -2789,7 +2789,9 @@ class Version45Tests(unittest.TestCase):
             r = self._cross(tmp)
             r.deadline = float("inf")
             dirs = self._pair_dirs(r, "# good\n", "# bad\n")
-            (r.work / "test_mihenk.sh").write_text("grep -q good $1 && echo PASSED 1/1 && exit 0; echo 'FAILED: R1 bad'; echo PASSED 0/1; exit 1\n")
+            (r.work / "test_mihenk.sh").write_text(
+                "grep -q good $1 && echo PASSED 2/2 && exit 0; "
+                "echo 'FAILED: R1 bad'; echo 'FAILED: R2 bad'; echo PASSED 0/2; exit 1\n")
             mihenk.git(r.work, "add", "-A")
             mihenk.git(r.work, "commit", "-qm", "base test")
             for d in dirs.values():
@@ -2806,6 +2808,54 @@ class Version45Tests(unittest.TestCase):
             r.cross_break(dirs)
             self.assertIn("breaker_xa:R9", judged)
             self.assertNotIn("breaker_xb:R4", judged)
+
+    def test_cross_break_judges_trailing_checks_when_attack_tightens_ranking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            r.deadline = float("inf")
+            dirs = self._pair_dirs(r, "# a\n", "# b\n")
+            (r.work / "test_mihenk.sh").write_text(
+                "grep -q '# a' $1 && echo PASSED 1/1 && exit 0; echo 'FAILED: R1 b'; echo PASSED 0/1; exit 1\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "base test")
+            for d in dirs.values():
+                r.copy_tests_to(d)
+            def fake_call(role, workdir, message, title, **k):
+                if "solution a" in title:
+                    (workdir / "breaker_xa.sh").write_text(
+                        "grep -q '# b' $1 && echo PASSED 2/2 && exit 0; "
+                        "echo 'FAILED: R2 a1'; echo 'FAILED: R3 a2'; echo PASSED 0/2; exit 1\n")
+                elif "solution b" in title:
+                    (workdir / "breaker_xb.sh").write_text(
+                        "grep -q '# a' $1 && echo PASSED 2/2 && exit 0; "
+                        "echo 'FAILED: R4 wrong1'; echo 'FAILED: R5 wrong2'; echo PASSED 0/2; exit 1\n")
+                return ""
+            r.call = fake_call
+            judged = []
+            def fake_validate_all(checks):
+                judged.extend(k for k, _ in checks)
+                for k, _ in checks:
+                    if k.startswith("breaker_xb:"):
+                        r.disputed.add(k)
+                return [k for k, _ in checks if k not in r.disputed]
+            r.validate_all = fake_validate_all
+            r.cross_break(dirs)
+            self.assertIn("breaker_xa:R2", judged)
+            self.assertIn("breaker_xb:R4", judged, "trailing checks must be judged once the leader falls behind")
+            self.assertIn("breaker_xb:R5", judged)
+
+    def test_multi_rule_breaker_split_keeps_approved_checks_in_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            b1 = r.work / "breaker_1.sh"
+            b1.write_text("echo 'FAILED: R1 a'; echo 'FAILED: R2 b'; echo PASSED 0/2; exit 1\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "breaker split")
+            r.judge_all = lambda ask: [("right" if k.endswith(":R1") else "split", "") for k, *_ in ask]
+            kept = r.validate_all([("breaker_1:R2", "b"), ("breaker_1:R1", "a")])
+            self.assertEqual(kept, ["breaker_1:R1"])
+            self.assertIn("breaker_1:R2", r.disputed)
+            self.assertNotIn("breaker_1", r.disputed, "a split on R2 must not exclude approved R1 from the gate")
 
 
 if __name__ == "__main__":
