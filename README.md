@@ -25,15 +25,15 @@ What makes a decision trustworthy here:
 - **A bug without a test** (from the distinguisher or the goal checker) is closed only when its finder no longer sees it.
 - **Limits:** at most 40 worker calls, per-role timeouts, `--minutes` for the whole run (0 means no limit).
 
-**Profiles.** A planner reads the task and picks a profile (`--profile` overrides it):
+**Profiles.** A planner reads the task and picks a profile automatically (`--profile` overrides it). Every profile except `single` requires **two models** (auto-discovered from the model server or OpenCode config if `second_model` is not set in `mihenk.json`):
 
-| Profile | For | Roles |
-|---|---|---|
-| `heavy` | a new module or large change with easy-to-miss rules (faults, persistence, resource limits) | two models: reader, two testers, two solvers, cross-break, jury, distinguisher, worker, breaker, architect; two-model arbiters and referees |
-| `medium` | a feature or bug fix within the existing design | two models: tester, worker, one breaker round, two-model referees |
-| `light` | a small mechanical change | two models: tester, worker, two-model referees |
-| `review` | explain or analyse code; nothing is changed | two reviewers (on two models), merger |
-| `single` | baseline: the plain single agent on one model, to measure what the harness adds | one coder |
+| Profile | Models | Solvers | Testers | Breaker rounds | Architect | Thinking level | For & Roles |
+|---|---:|---:|---:|---:|---|---|---|
+| `heavy` | 2 | 2 | 2 | 6 (alternating) | Yes | High (`+1`) | New modules or complex changes with strict rules (faults, persistence, limits). Reader, two testers, two solvers, cross-break, blind jury, distinguisher, worker, breaker, architect; two-model arbiters, referees, and goal-check. |
+| `medium` | 2 | 1 | 1 | 1 | No | Normal (`0`) | Features or bug fixes within an existing design. Tester, worker, one breaker round, two-model referees and arbiters. |
+| `light` | 2 | 1 | 1 | 0 | No | Low (`-1`) | Small, mechanical changes with clear scope. Tester, worker, two-model referees. |
+| `review` | 2 | 0 | 0 | 0 | No | Normal (`0`) | Read-only code analysis or questions (nothing is modified). Two independent reviewers (one per model) and a merger. |
+| `single` | 1 | 1 | 0 | 0 | No | Normal (`0`) | Baseline comparison on one model (no tester, referee, breaker, or architect) to measure what Mihenk adds. |
 
 **Thinking budgets.** A small HTTP/HTTPS proxy between OpenCode and the model server adds a thinking budget (`reasoning.max_tokens`) to every request and counts the tokens each role uses. Levels are 2k, 4k, 8k, 16k and 32k tokens. A short assessor call rates each new job; a job that fails is retried one level higher.
 
