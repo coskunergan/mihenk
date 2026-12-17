@@ -2727,6 +2727,86 @@ class Version45Tests(unittest.TestCase):
             r.evaluate_solvers(["a", "b"])
             self.assertEqual(called, [("distinguish", "a"), ("distinguish_model",)])
 
+    def test_virtual_goal_key_is_never_sent_to_referees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            r.deadline = float("inf")
+            judged = []
+            r.validate = lambda key, *a, **k: (judged.append(key), False)[1]
+            r.call = lambda role, *a, **k: "The specification does not require this."
+            r.last_call_failed = False
+            r.fix("goal", "missing feature", "- t")
+            self.assertEqual(judged, [])
+
+    def test_multi_rule_breaker_keeps_file_when_only_one_check_is_wrong(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            b1 = r.work / "breaker_1.sh"
+            b1.write_text("echo 'FAILED: R1 a'; echo 'FAILED: R2 b'; echo PASSED 0/2; exit 1\n")
+            b2 = r.work / "breaker_2.sh"
+            b2.write_text("echo 'FAILED: R9 c'; echo PASSED 0/1; exit 1\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "breakers")
+            r.judge_all = lambda ask: [("right" if k.endswith(":R1") else "wrong", "") for k, *_ in ask]
+            kept = r.validate_all([("breaker_1:R2", "b"), ("breaker_1:R1", "a")])
+            self.assertEqual(kept, ["breaker_1:R1"])
+            self.assertTrue(b1.exists(), "breaker_1.sh must stay when another check in it was judged right")
+            self.assertIn("breaker_1:R2", r.disputed)
+            self.assertNotIn("breaker_1", r.disputed)
+            r.judge = lambda *a: ("wrong", "")
+            self.assertFalse(r.validate("breaker_2:R9", "c"))
+            self.assertFalse(b2.exists(), "single-rule wrong breaker file is still removed")
+
+    def test_repeated_single_rule_regression_blocker_is_rejudged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            r.deadline = float("inf")
+            (r.work / "breaker_cross.sh").write_text("echo PASSED 1/1; exit 0\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "cross")
+            calls = []
+            def fake_score(d):
+                if "# try" in (d / "sol.sh").read_text():
+                    return (9, 10, [("breaker_cross:R7", "cross fail")])
+                return (0, 10, [("tester:R8", "orig fail")])
+            r.score = fake_score
+            def fake_call(role, workdir, *a, **k):
+                if role == "worker":
+                    (workdir / "sol.sh").write_text("# try\n")
+                return "attempted fix"
+            r.call = fake_call
+            r.last_call_failed = False
+            r.validate = lambda key, text, evidence="": (calls.append((key, evidence)), False)[1]
+            r.fix("tester:R8", "orig fail", "- t")
+            self.assertEqual(calls, [], "first regression block does not immediately rejudge")
+            r.fix("tester:R8", "orig fail", "- t")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "breaker_cross:R7")
+            self.assertIn("reverted 2 separate fixes", calls[0][1])
+
+    def test_cross_break_skips_judging_checks_that_fail_only_on_trailing_solution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            r.deadline = float("inf")
+            dirs = self._pair_dirs(r, "# good\n", "# bad\n")
+            (r.work / "test_mihenk.sh").write_text("grep -q good $1 && echo PASSED 1/1 && exit 0; echo 'FAILED: R1 bad'; echo PASSED 0/1; exit 1\n")
+            mihenk.git(r.work, "add", "-A")
+            mihenk.git(r.work, "commit", "-qm", "base test")
+            for d in dirs.values():
+                r.copy_tests_to(d)
+            def fake_call(role, workdir, message, title, **k):
+                if "solution a" in title:
+                    (workdir / "breaker_xa.sh").write_text("echo 'FAILED: R9 on_a'; echo PASSED 0/1; exit 1\n")
+                elif "solution b" in title:
+                    (workdir / "breaker_xb.sh").write_text("grep -q good $1 && echo PASSED 1/1 && exit 0; echo 'FAILED: R4 only_b'; echo PASSED 0/1; exit 1\n")
+                return ""
+            r.call = fake_call
+            judged = []
+            r.validate_all = lambda checks: (judged.extend(k for k, _ in checks), [k for k, _ in checks])[1]
+            r.cross_break(dirs)
+            self.assertIn("breaker_xa:R9", judged)
+            self.assertNotIn("breaker_xb:R4", judged)
+
 
 if __name__ == "__main__":
     unittest.main()

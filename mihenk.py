@@ -143,7 +143,8 @@ HYBRID_ROLES = {"tester": ("first", "second"), "solver": ("first", "second"), "b
                 "arbiter": ("first", "second"), "referee": ("first", "second"), "checker": ("second", "first")}
 # The role behind a job given to Run.parallel, so that jobs can be grouped by model.
 JOB_ROLE = {"phase_tester": "tester", "run_second_tester": "tester", "run_modeler": "modeler", "run_solver": "solver",
-            "improve_solver": "solver", "arbitrate": "arbiter", "settle_probe": "distinguisher"}
+            "improve_solver": "solver", "arbitrate": "arbiter", "settle_probe": "distinguisher",
+            "probe_diff": "distinguisher", "model_probe": "distinguisher"}
 SWAP_WAIT_MIN = 10.0       # how long a role waits for its model to be loaded before it starts anyway
 DEFAULT_PLAN = {"profile": "heavy", **PROFILES["heavy"], "reason": "default"}
 
@@ -571,6 +572,7 @@ class Run:
         self.disputed = set()   # test checks the referee judged wrong and the tester could not fix
         self.validated = set()  # test checks the referee already judged
         self.rechecked = set()  # checks judged again because a worker or the architect showed a defect in the test
+        self.regression_blocks = {}  # check key -> how many improving fixes it reverted via single-rule regression
         self.level = {}         # job key -> current thinking level (raised when a job fails)
         self.extra_bugs = []    # bugs found without a test (distinguisher, goal checker): (key, text)
         self.extra_meta = {}    # bug key -> how to check that a bug without a test is gone
@@ -1873,6 +1875,8 @@ class Run:
         if self.minutes_left() < 40:
             return
         self.set_stage("cross-break", 52, "each model tries to break the other one's solution")
+        base_rules = {m: len({k for k, _ in self.score(d)[2]}) for m, d in dirs.items()}
+        leader = min(base_rules, key=base_rules.get) if len(base_rules) == 2 and len(set(base_rules.values())) == 2 else None
         suffix, parent = Path(self.cfg["tester_file"]).suffix, Path(self.cross_file).parent
         jobs, files = [], {}
         for n, seat in (("a", 1), ("b", 0)):             # solver a is the first model's, so the second attacks it
@@ -1902,7 +1906,12 @@ class Run:
             git(self.work, "add", "-f", "--", f)
             git(self.work, "commit", "-qm", f"mihenk: test against solution {n}")
             failed[n] = (stem, fails)
-        checks = list({k: t for _, fails in failed.values() for fs in fails.values() for k, t in fs}.items())
+        all_checks = {k: t for _, fails in failed.values() for fs in fails.values() for k, t in fs}
+        leader_fails = {k for _, fails in failed.values() for k, _ in fails.get(leader, [])} if leader else set(all_checks)
+        checks = [(k, t) for k, t in all_checks.items() if k in leader_fails]
+        skipped = len(all_checks) - len(checks)
+        if skipped:
+            self.log(f"cross-break: skipped judging {skipped} check(s) that fail only on the trailing solution")
         most = int(self.cfg.get("cross_break_checks", 12))
         if len(checks) > most:
             self.log(f"{len(checks) - most} failing check(s) of the cross attack not judged; they stay in the gate",
@@ -2597,9 +2606,11 @@ class Run:
                 self.disputed.add(key)
                 self.log(f"{key} still fails after the tester fix ({again}); excluded from the gate")
             return False
-        elif test == self.cross_test and ":" in key:
-            self.disputed.add(key)       # one wrong check of a whole test suite: the rest of it stays
-            self.log(f"{key}: wrong check of the second test; excluded from the gate")
+        elif (test == self.cross_test
+              or any(k.startswith(test + ":") and k != key and k not in self.disputed for k in self.validated)
+              or any(k.startswith(test + ":") and k != key and v[0] == "right" for k, v in self.prejudged.items())) and ":" in key:
+            self.disputed.add(key)       # one wrong check of a multi-check test: the rest of it stays
+            self.log(f"{key}: wrong check of {test}; excluded from the gate")
         else:
             git(self.work, "rm", "-q", "-f", file)
             git(self.work, "commit", "-qm", f"mihenk: remove wrong breaker test {file}")
@@ -2690,14 +2701,17 @@ class Run:
             self.conclude_solutions(kept, found, self.arbitrate_pair(*found))
 
     def cross_check(self, kept, solutions, model):
-        """Both cross-checks of the kept solution with their probes first and their arbiters together."""
-        jobs = []
+        """Both cross-checks of the kept solution with their probes first (in parallel when slots allow) and their
+        arbiters together."""
+        pjobs, finishers = [], []
         if solutions:
-            found = self.probe_diff("distinguish", self.dir / "sol_a", self.dir / "sol_b")
-            jobs += [(found, lambda f, pairs: self.conclude_solutions(kept, f, pairs))] if found else []
+            pjobs.append((self.probe_diff, {"name": "distinguish", "dir_a": self.dir / "sol_a", "dir_b": self.dir / "sol_b"}))
+            finishers.append(lambda f, pairs: self.conclude_solutions(kept, f, pairs))
         if model:
-            found = self.model_probe()
-            jobs += [(found, self.conclude_model)] if found else []
+            pjobs.append((self.model_probe, {}))
+            finishers.append(self.conclude_model)
+        founds = self.parallel(pjobs) if len(pjobs) > 1 else [fn(**kw) for fn, kw in pjobs]
+        jobs = [(found, conclude) for found, conclude in zip(founds, finishers) if found]
         for (found, conclude), pairs in zip(jobs, self.arbitrate_all([f for f, _ in jobs])):
             conclude(found, pairs)
 
@@ -2728,7 +2742,7 @@ class Run:
         if found:
             self.conclude_model(found, self.arbitrate_pair(*found))
 
-    def model_probe(self):
+    def model_probe(self, **kw):
         """Cross-check the kept solution against the modeler's independent model on normal, in-capacity
         functional behaviour (no fault injection or overflow), so shared solver/tester misreadings surface."""
         m2 = self.dir / "private" / self.cfg["model2_file"]
@@ -2739,7 +2753,7 @@ class Run:
                  "injection and no exceeding capacity): active stateful modes/lifecycles interacting with other "
                  "operations, boundary arguments, ordering, and error codes.")
         try:
-            return self.probe_diff("distinguish_model", self.work, mdir, focus=focus)
+            return self.probe_diff("distinguish_model", self.work, mdir, focus=focus, **kw)
         finally:
             shutil.rmtree(mdir, ignore_errors=True)
 
@@ -2912,12 +2926,25 @@ class Run:
             git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
             self.log(f"reverted: failing checks {before} -> {after}" + (" (regression)" if new_rules else ""))
             self.raise_level(key, role="worker")
+            if new_rules and after < before and len(new_rules) == 1:
+                reg = next(iter(new_rules))
+                self.regression_blocks[reg] = self.regression_blocks.get(reg, 0) + 1
+                rtest, _, rrule = reg.partition(":")
+                is_rtest = rtest == "tester" or any(p.stem == rtest for p in self.work.glob(self.cfg["breaker_glob"]))
+                if self.regression_blocks[reg] >= 2 and rrule and is_rtest and reg not in self.rechecked and self.minutes_left() >= 15:
+                    self.rechecked.add(reg)
+                    self.log(f"{reg}: blocked {self.regression_blocks[reg]} improving fix(es) via regression; the referees judge the check again")
+                    reg_text = dict(fails).get(reg, "")
+                    self.validate(reg, reg_text, evidence=(
+                        f"This check ({reg}) reverted {self.regression_blocks[reg]} separate fixes that reduced overall "
+                        f"failing checks ({before} -> {after} on {key}). Verify whether {reg} itself contradicts the "
+                        f"specification or another validated test check."))
         if self.recheck(key, text, report, patch):
             self.attempts.pop(key, None)
             design.unlink(missing_ok=True)
             handoff_file.unlink(missing_ok=True)
             return
-        if not key.startswith("perf:") \
+        if not no_test and not key.startswith("perf:") \
                 and re.search(r"contradict|not required by the spec|specification does not", report, re.I) \
                 and key not in self.validated and not self.validate(key, text):
             self.attempts.pop(key, None)
@@ -3291,7 +3318,7 @@ class Run:
             if len(jobs) > len(self.homes):
                 self.log(f"{len(jobs)} jobs on {len(self.homes)} slots: {len(jobs) - len(self.homes)} of them start "
                          f"when a slot is free" + ('; "solvers": 1 in mihenk.json saves the second solver\'s time'
-                                                   if len(names) > 1 else ""))
+                                                   if len(names) > 1 and not self.plan.get("pair") else ""))
             self.parallel(jobs)
             self.phase_solvers(names=names)
         else:
@@ -3354,7 +3381,8 @@ class Run:
               "clean_rounds": self.clean_rounds, "breaker_round": self.breaker_round, "net_errors": self.net_errors,
               "breaker_bugs": sorted(self.breaker_bugs), "breaker_stuck_streak": self.breaker_stuck_streak,
               "breaker_started": self.breaker_started, "breaker_log": self.breaker_log,
-              "resume_notes": self.resume_notes, "rechecked": sorted(self.rechecked), "model_use": self.model_use,
+              "resume_notes": self.resume_notes, "rechecked": sorted(self.rechecked),
+              "regression_blocks": self.regression_blocks, "model_use": self.model_use,
               "swaps": self.swaps, "swap_seconds": self.swap_seconds, "pair_log": self.pair_log}
         tmp = self.dir / "state.json.tmp"
         tmp.write_text(json.dumps(st, indent=1))
@@ -3404,6 +3432,7 @@ class Run:
         self.progress = int(st.get("progress") or 0)
         self.resume_notes = list(st.get("resume_notes", []))
         self.rechecked = set(st.get("rechecked", []))
+        self.regression_blocks = {k: int(v) for k, v in st.get("regression_blocks", {}).items()}
         self.model_use = dict(st.get("model_use", {}))
         self.swaps = int(st.get("swaps", 0))
         self.swap_seconds = float(st.get("swap_seconds", 0.0))
@@ -3412,7 +3441,8 @@ class Run:
                  "args", "attempts", "stuck", "disputed", "validated", "level", "extra_bugs", "extra_meta",
                  "active_bug", "vote_log", "goal_checked", "worker_calls", "plan", "known_totals", "clean_rounds",
                  "breaker_round", "net_errors", "breaker_bugs", "breaker_stuck_streak", "breaker_started",
-                 "breaker_log", "resume_notes", "rechecked", "model_use", "swaps", "swap_seconds", "pair_log"}
+                 "breaker_log", "resume_notes", "rechecked", "regression_blocks", "model_use", "swaps",
+                 "swap_seconds", "pair_log"}
         unknown = sorted(set(st) - known)
         if unknown:
             self.log(f"WARNING: state.json has fields this driver does not know (ignored): {unknown}")
