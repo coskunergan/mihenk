@@ -152,11 +152,13 @@ Start it on a Colab L4:
 
 Details and measured speeds: [colab/README.md](colab/README.md) (Turkish).
 
-Status: on the first full two-model run (`kvstore`, Qwen4 + Inkling 2 Mini on Colab L4, `--sandbox`), the kept solution climbed from `24/38` to `34/38` (`+10` hidden checks, 36 two-model verdicts, 31 model swaps). Version 4.7 makes two models the default for every profile except `single` and renames the top profile back to `heavy`.
+Status: on the first full two-model run (`kvstore`, Qwen4 + Inkling 2 Mini on Colab L4, `--sandbox`), the kept solution climbed from `24/38` to `34/38` (`+10` hidden checks, 36 two-model verdicts, 31 model swaps, 23.8 h). For comparison, an earlier single-model `heavy` run on `4.3` also reached `34/38` in `7.4 h` (starting from `34/38`), and `single` runs ranged from unbuildable and `19/38` to `35/38`; whether the two-model setup beats single-model runs on average across tasks is not yet established. Version 4.7 makes two models the default for every profile except `single` and renames the top profile back to `heavy`.
 
 In every profile, a worker or the architect can report `TEST DEFECT: file:line — why` with the values it observed. Two referees then judge the check again, once, even if it was judged right before. If both agree, the tester repairs the test; a repair that loses checks or disables fault helpers is undone and the check leaves the gate.
 
 ## Running on Google Colab (NVIDIA A100-SXM4-40GB)
+
+> **Single-model note:** The A100 setup below serves only one model (`Qwen4-35B-A3B`), so in Mihenk 4.7 it can only run `--profile single` (baseline). For `heavy`, `medium`, `light`, or `review`, serve a second model (see [Two models](#two-models-default-for-all-profiles-except-single) above).
 
 Mihenk can run locally (keeping `--sandbox`, git history and cache on your machine) while the model runs on a **Google Colab NVIDIA A100-SXM4-40GB** (`sm_80`) exposed over a Cloudflare HTTPS tunnel.
 
