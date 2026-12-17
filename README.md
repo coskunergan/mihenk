@@ -149,7 +149,7 @@ A verdict of a pair counts only when both models give it; when they disagree the
 
 Start it on a Colab L4:
 
-1. Open [`colab/qwen4_inkling_basalt_l4.ipynb`](https://colab.research.google.com/github/coskunergan/mihenk/blob/hibrit/colab/qwen4_inkling_basalt_l4.ipynb), select the L4 GPU and run its single cell. It installs both models, measures their speed and opens a tunnel.
+1. Open [`colab/qwen4_inkling_basalt_l4.ipynb`](https://colab.research.google.com/github/coskunergan/mihenk/blob/main/colab/qwen4_inkling_basalt_l4.ipynb), select the L4 GPU and run its single cell. It installs both models, measures their speed and opens a tunnel.
 2. `bash colab/connect.sh https://XXXX.trycloudflare.com` adds both models to the OpenCode configuration.
 3. `python3 mihenk.py run benchmark/kvstore --config benchmark/kvstore/colab-hibrit.json --profile hybrid --minutes 0 --sandbox`
 

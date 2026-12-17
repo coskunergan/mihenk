@@ -51,7 +51,7 @@ python3 mihenk.py run /proje/yolu --profile heavy --minutes 0 --sandbox
 
 `hybrid` profilinde Qwen4 ve Inkling 2 Mini birlikte çalışır: ikisi de test ve çözüm yazar, birbirinin kodunu sınar, sonucu birlikte seçer.
 
-1. Defteri açıp L4 ile tek hücresini çalıştırın: https://colab.research.google.com/github/coskunergan/mihenk/blob/hibrit/colab/qwen4_inkling_basalt_l4.ipynb
+1. Defteri açıp L4 ile tek hücresini çalıştırın: https://colab.research.google.com/github/coskunergan/mihenk/blob/main/colab/qwen4_inkling_basalt_l4.ipynb
 2. Hücrenin yazdığı adresi bağlayın. `connect.sh` iki modeli de OpenCode ayarına ekler:
    ```bash
    bash colab/connect.sh https://XXXX.trycloudflare.com
