@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mihenk  # noqa: E402
 
 
-def make_run(tmp, profile="hybrid", **cfg_extra):
+def make_run(tmp, profile="heavy", **cfg_extra):
     proj = Path(tmp) / "proj"
     proj.mkdir()
     (proj / "TASK.md").write_text("Write sol.sh.\n")
@@ -689,9 +689,9 @@ class VerdictTests(unittest.TestCase):
 class GeneralizationTests(unittest.TestCase):
     def test_heavy_keeps_two_solvers_on_existing_code_and_hashes_editable(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r = make_run(tmp, profile="hybrid")
+            r = make_run(tmp, profile="heavy")
             (r.work / "sol.sh").write_text("\n".join(f"# line {i}" for i in range(25)) + "\n")
-            r.forced_profile = "hybrid"
+            r.forced_profile = "heavy"
             r.phase_plan()
             self.assertEqual(r.plan["solvers"], 2)
             r.forced_profile = "medium"
@@ -720,7 +720,7 @@ class GeneralizationTests(unittest.TestCase):
             }))
             args = types.SimpleNamespace(project=str(proj), config=str(custom), run_dir=str(Path(tmp) / "run"),
                                          minutes=0, sandbox=False, score_cmd=None, no_budget=True, no_cache=True,
-                                         profile="hybrid", question=None)
+                                         profile="heavy", question=None)
             r = mihenk.Run(args)
             r.dir.mkdir(parents=True)
             r.make_workspace(r.work)
@@ -839,7 +839,7 @@ class GeneralizationTests(unittest.TestCase):
 
     def test_parallel_solvers_receive_distinct_architectural_lenses(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r = make_run(tmp, profile="hybrid")
+            r = make_run(tmp, profile="heavy")
             ma = r.solver_message("a")
             mb = r.solver_message("b")
             self.assertNotEqual(ma, mb)
@@ -1047,7 +1047,7 @@ class ResilienceAndLevelTests(unittest.TestCase):
 
     def test_hard_roles_never_start_below_floor_and_heavy_guarantees_level_3(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r = make_run(tmp, profile="hybrid", retry_delay=0.0)
+            r = make_run(tmp, profile="heavy", retry_delay=0.0)
             p = self._dummy_proxy()
             r.proxies = [p]
             seen_budgets = []
@@ -1092,7 +1092,7 @@ class ResilienceAndLevelTests(unittest.TestCase):
 
     def test_solver_and_modeler_get_recovery_pass_when_first_build_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r = make_run(tmp, profile="hybrid")
+            r = make_run(tmp, profile="heavy")
             r.use_cache = True
             r.cache_root = Path(tmp) / "cache"
             r.prepare_solvers()
@@ -2286,7 +2286,7 @@ class Version45Tests(unittest.TestCase):
                 (proj / "mihenk.json").write_text(json.dumps(cfg))
                 r = mihenk.Run(types.SimpleNamespace(
                     project=str(proj), config=None, run_dir=str(Path(tmp) / "hrun"), minutes=0, sandbox=False,
-                    score_cmd=None, no_budget=False, no_cache=True, profile="hybrid", question=None))
+                    score_cmd=None, no_budget=False, no_cache=True, profile="heavy", question=None))
                 r.main()
             finally:
                 os.environ.update(old)
@@ -2323,7 +2323,7 @@ class Version45Tests(unittest.TestCase):
             self.assertEqual(st["swaps"], r.swaps)
 
     def _two(self, tmp, **kw):
-        return make_run(tmp, "hybrid", model="s/q", model_parallel="s/q",
+        return make_run(tmp, "heavy", model="s/q", model_parallel="s/q",
                         role_models={"arbiter": ["s/q", "s/i"], "referee": ["s/q", "s/i"]}, **kw)
 
     def test_jobs_are_grouped_by_model_and_results_keep_their_order(self):
@@ -2388,8 +2388,8 @@ class Version45Tests(unittest.TestCase):
 
     def test_hybrid_needs_two_models(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r = make_run(tmp, "hybrid", second_model=None)
-            r.forced_profile = "hybrid"
+            r = make_run(tmp, "heavy", second_model=None)
+            r.forced_profile = "heavy"
             with self.assertRaises(SystemExit) as e:
                 r.phase_plan()
             self.assertIn("second_model", str(e.exception))
@@ -2519,7 +2519,7 @@ class Version45Tests(unittest.TestCase):
         return dirs
 
     def _cross(self, tmp):
-        return make_run(tmp, "hybrid", model="s/q", model_parallel="s/q", role_models={
+        return make_run(tmp, "heavy", model="s/q", model_parallel="s/q", role_models={
             k: ["s/q", "s/i"] for k in ("arbiter", "referee", "juror", "solver", "breaker", "tester", "worker")})
 
     def test_tests_decide_before_the_jury(self):
@@ -2871,10 +2871,10 @@ class Version45Tests(unittest.TestCase):
             self.assertIn("breaker_1:R2", r.disputed)
             self.assertNotIn("breaker_1", r.disputed, "a split on R2 must not exclude approved R1 from the gate")
 
-    def test_heavy_is_removed_and_all_non_single_profiles_require_two_models(self):
-        self.assertNotIn("heavy", mihenk.PROFILES)
-        self.assertEqual(mihenk.DEFAULT_PLAN["profile"], "hybrid")
-        for prof in ("hybrid", "medium", "light", "review"):
+    def test_heavy_is_default_and_all_non_single_profiles_require_two_models(self):
+        self.assertNotIn("hybrid", mihenk.PROFILES)
+        self.assertEqual(mihenk.DEFAULT_PLAN["profile"], "heavy")
+        for prof in ("heavy", "medium", "light", "review"):
             self.assertTrue(mihenk.PROFILES[prof].get("pair"), prof)
             with tempfile.TemporaryDirectory() as tmp:
                 r = make_run(tmp, profile=prof, model="srv/q", second_model=None)
@@ -2904,7 +2904,7 @@ class Version45Tests(unittest.TestCase):
         import http.server
         import threading
         with tempfile.TemporaryDirectory() as tmp:
-            r = make_run(tmp, profile="hybrid", model="colab/qwen4", second_model=None)
+            r = make_run(tmp, profile="heavy", model="colab/qwen4", second_model=None)
             cfg_text = json.dumps({"providers": {"colab": {"models": {"qwen4": {}, "inkling": {}}}}})
             self.assertEqual(r.discover_second_model(cfg_text), "colab/inkling")
 

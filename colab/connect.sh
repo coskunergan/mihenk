@@ -69,6 +69,6 @@ echo "Ready. To run any project on the Colab L4, put this in its mihenk.json:"
 echo '  "model": "colab/qwen4", "model_parallel": "colab/qwen4", "parallel": 3, "context": 262144, "context_parallel": 262144'
 echo '  ("parallel" must match SLOTS in the Colab cell: 3 or 2)'
 if [ "$COUNT" -gt 1 ]; then
-  echo '  Two models: add "second_model": "colab/inkling" and run with --profile hybrid'
+  echo '  Two models: both models are picked up automatically (or set "second_model": "colab/inkling" in mihenk.json)'
 fi
 echo "A mihenk 4.2 run that is waiting for the server picks this address up by itself."

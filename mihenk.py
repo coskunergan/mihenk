@@ -119,11 +119,11 @@ ROLE_MAX = {"reviewer": 3, "merger": 3, "reporter": 1, "checker": 3, "architect"
             "distinguisher": 3, "referee": 3, "arbiter": 3, "juror": 3}
 # Profiles: which roles a job uses, the most breaker rounds, and a shift added to every assessed thinking level.
 PROFILES = {
-    # hybrid: two models work side by side. Each writes a test from the specification and a solution; every test runs on
+    # heavy: two models work side by side. Each writes a test from the specification and a solution; every test runs on
     # both solutions, each model tries to break the other's solution, and the tests, then a jury of both models, choose.
     # A verdict of a pair (arbiters, referees, jurors) counts only when the two models agree. The server holds one
     # model at a time, so jobs are grouped by model.
-    "hybrid":    {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1,
+    "heavy":     {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1,
                   "ambiguity": True, "pair": True, "cross": True},
     "medium":    {"tester": True,  "solvers": 1, "breaker_rounds": 1, "architect": False, "level_shift": 0,
                   "pair": True},
@@ -147,7 +147,7 @@ JOB_ROLE = {"phase_tester": "tester", "run_second_tester": "tester", "run_modele
             "improve_solver": "solver", "arbitrate": "arbiter", "settle_probe": "distinguisher",
             "probe_diff": "distinguisher", "model_probe": "distinguisher"}
 SWAP_WAIT_MIN = 10.0       # how long a role waits for its model to be loaded before it starts anyway
-DEFAULT_PLAN = {"profile": "hybrid", **PROFILES["hybrid"], "reason": "default"}
+DEFAULT_PLAN = {"profile": "heavy", **PROFILES["heavy"], "reason": "default"}
 
 
 def has_repeat_loop(text, min_len=40, max_len=400, repeats=4):
@@ -1674,9 +1674,9 @@ class Run:
                 j = json.loads(m[-1])
                 name, reason = j.get("profile"), j.get("reason", "")
             except (IndexError, ValueError):
-                name, reason = "hybrid", "planner gave no readable answer"
+                name, reason = "heavy", "planner gave no readable answer"
         if name not in PROFILES:
-            name, reason = "hybrid", f"unknown profile {name!r}"
+            name, reason = "heavy", f"unknown profile {name!r}"
         self.plan = {"profile": name, **PROFILES[name], "reason": reason}
         if self.plan.get("pair"):
             ok = self.two_models("reviewer") if name == "review" else (
@@ -1686,8 +1686,8 @@ class Run:
                     f"mihenk: profile {name!r} requires two models (only 'single' runs on one model). "
                     "Set \"second_model\" in mihenk.json, make a second model available on the model server or "
                     "OpenCode config, or set two-model lists in \"role_models\".")
-        if self.existing_code() and self.plan["profile"] != "hybrid":
-            self.plan["solvers"] = 0      # light/medium edit in place; hybrid still compares two independent branches
+        if self.existing_code() and self.plan["profile"] != "heavy":
+            self.plan["solvers"] = 0      # light/medium edit in place; heavy still compares two independent branches
         if "solvers" in self.cfg:
             self.plan["solvers"] = int(self.cfg["solvers"])
         self.log(f"profile {name}: {reason}", plan=self.plan)

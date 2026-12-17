@@ -1,7 +1,5 @@
 # Mihenk
 
-> **Branch `hibrit`:** experimental version with two cooperating models (`--profile hybrid`). The stable version is on `main`. See [Two models](#two-models-profile-hybrid).
-
 *Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 4.6 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
 
 A harness that tests the code a **local** LLM says is "done". A Python script runs the loop; each role runs as an [OpenCode](https://opencode.ai) agent against an OpenAI-compatible model server (local GPU or Google Colab). The first target is embedded C: power-fail-safe storage on NOR flash.
@@ -31,12 +29,11 @@ What makes a decision trustworthy here:
 
 | Profile | For | Roles |
 |---|---|---|
-| `heavy` | a new module or large change with easy-to-miss rules (faults, persistence, resource limits) | reader, tester, modeler, two solvers, distinguisher, worker, breaker, architect |
-| `hybrid` | as `heavy`, with a second model (chosen with `--profile hybrid`, needs `second_model`) | as `heavy`, but both models write a test and a solution, attack each other's solution and choose together; arbiters and referees are pairs of two models |
-| `medium` | a feature or bug fix within the existing design | tester, worker, one breaker round |
-| `light` | a small mechanical change | tester, worker |
-| `review` | explain or analyse code; nothing is changed | two reviewers, merger |
-| `single` | baseline: the plain single agent in the same harness, to measure what the harness adds | one coder |
+| `heavy` | a new module or large change with easy-to-miss rules (faults, persistence, resource limits) | two models: reader, two testers, two solvers, cross-break, jury, distinguisher, worker, breaker, architect; two-model arbiters and referees |
+| `medium` | a feature or bug fix within the existing design | two models: tester, worker, one breaker round, two-model referees |
+| `light` | a small mechanical change | two models: tester, worker, two-model referees |
+| `review` | explain or analyse code; nothing is changed | two reviewers (on two models), merger |
+| `single` | baseline: the plain single agent on one model, to measure what the harness adds | one coder |
 
 **Thinking budgets.** A small HTTP/HTTPS proxy between OpenCode and the model server adds a thinking budget (`reasoning.max_tokens`) to every request and counts the tokens each role uses. Levels are 2k, 4k, 8k, 16k and 32k tokens. A short assessor call rates each new job; a job that fails is retried one level higher.
 
@@ -106,11 +103,11 @@ Optional settings:
 | `breaker_rescue` | true | A breaker that was stopped at its limit, or reported a bug its test does not show, gets a follow-up of at most `breaker_rescue_minutes` (15) to turn its finding into a test. |
 | `breaker_audit` | true | Even breaker rounds audit the specification rule by rule instead of attacking the code: all roles share one model, so a shared misreading passes every own test. |
 | `role_models` | none | A model per role, for example `{"modeler": "other/model", "solver": "other/model"}`. With one model for every role the heavy profile's voters share its misreadings of the specification; the run log warns about it. A list gives each member of a pair its own model: `{"arbiter": ["colab/qwen4", "colab/inkling"]}` (also `referee`, and `solver` for a and b). |
-| `second_model` | none | The second model of the `hybrid` profile, for example `"colab/inkling"`; `role_models` overrides single roles. |
-| `cross_break_minutes` | 20 | `hybrid`: time limit of each model's attack on the other one's solution. A test written by then still counts. |
-| `cross_break_checks` | 12 | `hybrid`: failing checks of the cross attack that the referees judge, all in one batch; more stay in the gate unjudged. |
-| `choose_max_minutes` | 120 | `hybrid`: no new improvement round starts after this time. |
-| `improve_rounds` | 2 | `hybrid`: how often both authors improve their solutions when the two models do not choose the same one. |
+| `second_model` | auto | The second model used by all two-model profiles (`heavy`, `medium`, `light`, `review`), e.g. `"colab/inkling"`; auto-discovered from the server or OpenCode config if omitted. `role_models` overrides single roles. |
+| `cross_break_minutes` | 20 | `heavy`: time limit of each model's attack on the other one's solution. A test written by then still counts. |
+| `cross_break_checks` | 12 | `heavy`: failing checks of the cross attack that the referees judge, all in one batch; more stay in the gate unjudged. |
+| `choose_max_minutes` | 120 | `heavy`: no new improvement round starts after this time. |
+| `improve_rounds` | 2 | `heavy`: how often both authors improve their solutions when the two models do not choose the same one. |
 | `perf_budget` | none | Seconds a test may take: one number for every test, or `{"tester": 30, "breaker_*": 20}` by test name. A slower test is a failure `perf:<test>` that a worker fixes like any other. |
 | `score_repeat` | 1 | How many times the external scorer (`--score-cmd`) runs after each accepted change; its time is logged. |
 | `breaker_max_minutes` | none | Time limit for all breaker rounds together. Breaker rounds also stop after two bugs in a row that the breakers found and the workers could not fix. |
@@ -127,7 +124,7 @@ Known limits of the isolation:
 - Referees and the arbiter work in copies that do not hold the solution source. The tester works in the project; for new code the source is still a stub, for a change to existing code it must build against the real code. A `read: deny` rule alone does not stop a role with a shell from reading a file.
 - The sandbox keeps the network: the roles reach the model server through it. OpenCode's web search is denied, but a shell command could still reach the network.
 
-## Two models (profile `hybrid`)
+## Two models (default for all profiles except `single`)
 
 Both models work from the specification, independently:
 
@@ -151,7 +148,7 @@ Start it on a Colab L4:
 
 1. Open [`colab/qwen4_inkling_basalt_l4.ipynb`](https://colab.research.google.com/github/coskunergan/mihenk/blob/main/colab/qwen4_inkling_basalt_l4.ipynb), select the L4 GPU and run its single cell. It installs both models, measures their speed and opens a tunnel.
 2. `bash colab/connect.sh https://XXXX.trycloudflare.com` adds both models to the OpenCode configuration.
-3. `python3 mihenk.py run benchmark/kvstore --config benchmark/kvstore/colab-hibrit.json --profile hybrid --minutes 0 --sandbox`
+3. `python3 mihenk.py run benchmark/kvstore --config benchmark/kvstore/colab-hibrit.json --minutes 0 --sandbox`
 
 Details and measured speeds: [colab/README.md](colab/README.md) (Turkish).
 
