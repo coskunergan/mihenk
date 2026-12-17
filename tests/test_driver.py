@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mihenk  # noqa: E402
 
 
-def make_run(tmp, profile="heavy", **cfg_extra):
+def make_run(tmp, profile="hybrid", **cfg_extra):
     proj = Path(tmp) / "proj"
     proj.mkdir()
     (proj / "TASK.md").write_text("Write sol.sh.\n")
@@ -25,8 +25,11 @@ def make_run(tmp, profile="heavy", **cfg_extra):
     (proj / "basic.sh").write_text("exit 0\n")
     cfg = {"task": "TASK.md", "editable": ["sol.sh"], "basic_test": "sh basic.sh",
            "test_template": "sh {file} sol.sh", "tester_file": "test_mihenk.sh", "model_file": "model_mihenk.sh",
-           "harness_file": "harness_mihenk.sh", "model2_file": "model2_mihenk.sh", "breaker_glob": "breaker_*.sh", "test_timeout": 20, "parallel": 2}
-    cfg.update(cfg_extra)
+           "harness_file": "harness_mihenk.sh", "model2_file": "model2_mihenk.sh", "breaker_glob": "breaker_*.sh",
+           "test_timeout": 20, "parallel": 2}
+    if profile != "single" and "second_model" not in cfg_extra and "role_models" not in cfg_extra:
+        cfg["second_model"] = "srv/m2"
+    cfg.update({k: v for k, v in cfg_extra.items() if v is not None})
     (proj / "mihenk.json").write_text(json.dumps(cfg))
     args = types.SimpleNamespace(project=str(proj), config=None, run_dir=str(Path(tmp) / "run"), minutes=0,
                                  sandbox=False, score_cmd=None, no_budget=True, no_cache=True, profile=profile,
@@ -46,7 +49,7 @@ class Fake:
     def __init__(self, run, actions):
         self.run, self.actions, self.calls = run, actions, []
 
-    def __call__(self, role, workdir, message, title, level=None, slot=0, deliverable=None, limit=None):
+    def __call__(self, role, workdir, message, title, level=None, slot=0, deliverable=None, limit=None, seat=0):
         self.calls.append(role)
         self.seen = getattr(self, "seen", [])
         self.seen.append({"role": role, "workdir": Path(workdir), "message": message, "deliverable": deliverable})
@@ -148,6 +151,8 @@ class SolverChoiceTests(unittest.TestCase):
             r.distinguish = lambda kept: None
             r.check_shared_failures = lambda: None
             r.diff_solutions = lambda: None
+            r.plan["cross"] = False
+            r.cross_check = lambda *a: None
             r.evaluate_solvers(["a", "b"])
             self.assertIn("solution a", (r.work / "sol.sh").read_text())
 
@@ -168,6 +173,8 @@ class SolverChoiceTests(unittest.TestCase):
                 r.disputed.add("tester:R18")   # the referee judged R18 wrong
             r.vote = clean
             r.diff_solutions = lambda: None
+            r.plan["cross"] = False
+            r.cross_check = lambda *a: None
             r.distinguish = lambda kept: None
             r.evaluate_solvers(["a", "b"])
             self.assertEqual(order, ["clean"])
@@ -283,6 +290,9 @@ class VoteTests(unittest.TestCase):
     def stub_settle(self, r, result):
         calls = []
         r.settle = lambda key, text, own, other: calls.append(key) or (result, "report")
+        r.settle_probe = lambda key, text, model_dir, other_dir, **k: (calls.append(key), ("box", "p", 0, "a", "b", {}))[1]
+        r.arbitrate_all = lambda qs: [[("A", ""), ("A", "")] for _ in qs]
+        r.settle_verdict = lambda f, p, k: (result, "report")
         return calls
 
     def test_majority_failing_is_settled_and_kept_if_right(self):
@@ -337,7 +347,7 @@ class VoteTests(unittest.TestCase):
                 shutil.copytree(r.work, d)
                 (d / "sol.sh").write_text(body + "\n")
             for word, expected in (("A", "right"), ("B", "wrong"), ("OPEN", "wrong")):
-                def call(role, workdir, message, title, level=None, slot=0, word=word):
+                def call(role, workdir, message, title, level=None, slot=0, word=word, seat=0):
                     if role == "distinguisher":
                         (Path(workdir) / "probe_mihenk.sh").write_text("echo \"CHECK: $(sh sol.sh)\"\n")
                     return word
@@ -353,7 +363,7 @@ class VoteTests(unittest.TestCase):
                 shutil.copytree(r.work, d)
                 (d / "sol.sh").write_text(body + "\n")
             for probe in ("sh sol.sh\n", "sh sol.sh; echo 'CHECK: same'\n"):
-                def call(role, workdir, message, title, level=None, slot=0, probe=probe):
+                def call(role, workdir, message, title, level=None, slot=0, probe=probe, seat=0):
                     if role == "distinguisher":
                         (Path(workdir) / "probe_mihenk.sh").write_text(probe)
                     return "A"
@@ -449,7 +459,7 @@ class ReviewFixTests(unittest.TestCase):
             r = make_run(tmp)
             seen = []
 
-            def call(role, workdir, message, title, level=None, slot=0):
+            def call(role, workdir, message, title, level=None, slot=0, seat=0):
                 seen.append((Path(workdir), (Path(workdir) / "sol.sh").exists()))
                 (Path(workdir) / "referee_check.sh").write_text(title)
                 return "notes\nTEST_WRONG\n...\nTEST_RIGHT\n"
@@ -518,7 +528,7 @@ class ReviewFixTests(unittest.TestCase):
                 (d / "sol.sh").write_text(line + "\n")
             seen = []
 
-            def call(role, workdir, message, title, level=None, slot=0):
+            def call(role, workdir, message, title, level=None, slot=0, seat=0):
                 w = Path(workdir)
                 if role == "distinguisher":
                     (w / "probe_mihenk.sh").write_text("sh sol.sh\n")
@@ -639,7 +649,7 @@ class VerdictTests(unittest.TestCase):
             for pair, want in ((["A", "B"], "undecided"), (["", ""], "undecided"), (["B", ""], "undecided")):
                 it = iter([v for v in pair for _ in range(1 if v else 2)])      # no verdict: asked once more
 
-                def call(role, workdir, message, title, level=None, slot=0):
+                def call(role, workdir, message, title, level=None, slot=0, seat=0):
                     if role == "distinguisher":
                         (Path(workdir) / "probe_mihenk.sh").write_text("sh sol.sh\n")
                         return ""
@@ -668,7 +678,7 @@ class VerdictTests(unittest.TestCase):
             r.vote_log.append("tester:R16: kept (test right vs model2)")
             seen = []
 
-            def fake_call(role, workdir, message, title, level=None, slot=0):
+            def fake_call(role, workdir, message, title, level=None, slot=0, seat=0):
                 seen.append(message)
                 return ""
             r.call = fake_call
@@ -679,9 +689,9 @@ class VerdictTests(unittest.TestCase):
 class GeneralizationTests(unittest.TestCase):
     def test_heavy_keeps_two_solvers_on_existing_code_and_hashes_editable(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r = make_run(tmp, profile="heavy")
+            r = make_run(tmp, profile="hybrid")
             (r.work / "sol.sh").write_text("\n".join(f"# line {i}" for i in range(25)) + "\n")
-            r.forced_profile = "heavy"
+            r.forced_profile = "hybrid"
             r.phase_plan()
             self.assertEqual(r.plan["solvers"], 2)
             r.forced_profile = "medium"
@@ -710,7 +720,7 @@ class GeneralizationTests(unittest.TestCase):
             }))
             args = types.SimpleNamespace(project=str(proj), config=str(custom), run_dir=str(Path(tmp) / "run"),
                                          minutes=0, sandbox=False, score_cmd=None, no_budget=True, no_cache=True,
-                                         profile="heavy", question=None)
+                                         profile="hybrid", question=None)
             r = mihenk.Run(args)
             r.dir.mkdir(parents=True)
             r.make_workspace(r.work)
@@ -776,7 +786,7 @@ class GeneralizationTests(unittest.TestCase):
                 (w / "tests" / "breaker_1.sh").write_text("echo 'FAILED: R9 bad'; exit 1\n")
                 return "BUG FOUND"
 
-            def fake_call(role, workdir, message, title, level=None, slot=0):
+            def fake_call(role, workdir, message, title, level=None, slot=0, seat=0):
                 if role == "breaker":
                     return break_check(Path(workdir), message)
                 if role == "referee":
@@ -820,6 +830,8 @@ class GeneralizationTests(unittest.TestCase):
             self.assertLess(r.rank(r.dir / "sol_b")[0], r.rank(r.dir / "sol_a")[0])
             r.vote = lambda *a, **k: None
             r.diff_solutions = lambda: None
+            r.plan["cross"] = False
+            r.cross_check = lambda *a: None
             r.distinguish = lambda kept: None
             r.distinguish_model = lambda: None
             r.evaluate_solvers(["a", "b"])
@@ -827,7 +839,7 @@ class GeneralizationTests(unittest.TestCase):
 
     def test_parallel_solvers_receive_distinct_architectural_lenses(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r = make_run(tmp, profile="heavy")
+            r = make_run(tmp, profile="hybrid")
             ma = r.solver_message("a")
             mb = r.solver_message("b")
             self.assertNotEqual(ma, mb)
@@ -844,7 +856,7 @@ class GeneralizationTests(unittest.TestCase):
                 (d / "sol.sh").write_text(body + "\n")
             verdicts = iter(["A", "B"])
 
-            def split_call(role, workdir, message, title, level=None, slot=0):
+            def split_call(role, workdir, message, title, level=None, slot=0, seat=0):
                 if role == "distinguisher":
                     (Path(workdir) / "probe_mihenk.sh").write_text("sh sol.sh\n")
                     return ""
@@ -857,7 +869,7 @@ class GeneralizationTests(unittest.TestCase):
             (r.dir / "private" / "model2_mihenk.sh").write_text("echo right\n")
             (r.work / "sol.sh").write_text("echo wrong\n")
 
-            def model_call(role, workdir, message, title, level=None, slot=0):
+            def model_call(role, workdir, message, title, level=None, slot=0, seat=0):
                 if role == "distinguisher":
                     (Path(workdir) / "probe_mihenk.sh").write_text("sh sol.sh\n")
                     return ""
@@ -875,7 +887,7 @@ class GeneralizationTests(unittest.TestCase):
             (r.work / "sol.sh").write_text("# " + "a" * 42000 + "\n")
             seen = []
 
-            def fake_call(role, workdir, message, title, level=None, slot=0):
+            def fake_call(role, workdir, message, title, level=None, slot=0, seat=0):
                 seen.append(message)
                 return "DONE\n"
             r.call = fake_call
@@ -894,7 +906,7 @@ class LogicAuditTests(unittest.TestCase):
                 shutil.copytree(r.work, d)
                 (d / "sol.sh").write_text(body + "\n")
 
-            def call(role, workdir, message, title, level=None, slot=0):
+            def call(role, workdir, message, title, level=None, slot=0, seat=0):
                 if role == "distinguisher":
                     (Path(workdir) / "probe_mihenk.sh").write_text("echo PROBE_SCENARIO\nsh sol.sh\n")
                     return ""
@@ -949,7 +961,7 @@ class LogicAuditTests(unittest.TestCase):
                 shutil.copytree(r.work, d)
                 (d / "sol.sh").write_text("echo old_bug\n")
 
-            def call(role, workdir, message, title, level=None, slot=0):
+            def call(role, workdir, message, title, level=None, slot=0, seat=0):
                 if role == "referee":
                     return "TEST_WRONG"
                 if role == "tester":
@@ -976,7 +988,7 @@ class LogicAuditTests(unittest.TestCase):
             r.plan["solvers"] = 1
             seen = []
 
-            def call(role, workdir, message, title, level=None, slot=0):
+            def call(role, workdir, message, title, level=None, slot=0, seat=0):
                 w = Path(workdir)
                 if role == "tester":
                     (w / "test_mihenk.sh").write_text("echo 'PASSED 1/1'\n")
@@ -1035,7 +1047,7 @@ class ResilienceAndLevelTests(unittest.TestCase):
 
     def test_hard_roles_never_start_below_floor_and_heavy_guarantees_level_3(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r = make_run(tmp, profile="heavy", retry_delay=0.0)
+            r = make_run(tmp, profile="hybrid", retry_delay=0.0)
             p = self._dummy_proxy()
             r.proxies = [p]
             seen_budgets = []
@@ -1080,7 +1092,7 @@ class ResilienceAndLevelTests(unittest.TestCase):
 
     def test_solver_and_modeler_get_recovery_pass_when_first_build_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r = make_run(tmp, profile="heavy")
+            r = make_run(tmp, profile="hybrid")
             r.use_cache = True
             r.cache_root = Path(tmp) / "cache"
             r.prepare_solvers()
@@ -1090,7 +1102,7 @@ class ResilienceAndLevelTests(unittest.TestCase):
             shutil.copy(r.work / "basic.sh", r.dir / "modeler" / "basic.sh")
             calls = []
 
-            def fake_call(role, workdir, message, title, level=None, slot=0, limit=None):
+            def fake_call(role, workdir, message, title, level=None, slot=0, limit=None, seat=0):
                 calls.append((role, title))
                 w = Path(workdir)
                 if role == "solver":
@@ -1197,7 +1209,7 @@ class ResilienceAndLevelTests(unittest.TestCase):
             (r.work / ".mihenk" / "task.md").write_text("UNIQUE_SPEC_MARKER_XYZ\n")
             seen = []
 
-            def fake_call(role, workdir, message, title, level=None, slot=0):
+            def fake_call(role, workdir, message, title, level=None, slot=0, seat=0):
                 seen.append(message)
                 return "LEVEL: 0\nREASON: low guess\n"
             r.call = fake_call
@@ -1641,7 +1653,7 @@ class Version4Tests(unittest.TestCase):
     # 2.6, 2.1, version
     def test_output_reserve_single_model_warning_and_version(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r = make_run(tmp, model="srv/m#low", model_parallel="srv/m#par")
+            r = make_run(tmp, model="srv/m#low", model_parallel="srv/m#par", second_model=None)
             parsed = json.loads(r.ensure_model('{"providers": {"p": {"models": {"a": {}}}}}', "p/qwen4"))
             self.assertEqual(parsed["providers"]["p"]["models"]["qwen4"]["limit"]["output"], 32768)
             r.warn_single_model()
@@ -2037,7 +2049,7 @@ class Version42Tests(unittest.TestCase):
             r.validate = lambda k, t: True
             seen = []
 
-            def call(role, workdir, message, title, level=None, slot=0, limit=None):
+            def call(role, workdir, message, title, level=None, slot=0, limit=None, seat=0):
                 seen.append((title, limit, message))
                 if "follow-up" in title:
                     (r.work / "breaker_6b.sh").write_text("echo 'FAILED: R9 x'; echo 'PASSED 0/1'; exit 1\n")
@@ -2056,7 +2068,7 @@ class Version42Tests(unittest.TestCase):
             # a breaker that finished by itself and found nothing costs no follow-up
             seen.clear()
 
-            def clean(role, workdir, message, title, level=None, slot=0, limit=None):
+            def clean(role, workdir, message, title, level=None, slot=0, limit=None, seat=0):
                 seen.append(title)
                 r.last_call = {"capped": False, "timed_out": False}
                 return "`NO BUG FOUND`: tried a, b"
@@ -2073,6 +2085,8 @@ class Version42Tests(unittest.TestCase):
             (r.dir / "sol_b" / "sol.sh").write_text("exit 1\n")
             voted = []
             r.vote = lambda: voted.append((r.dir / "sol_b").exists())
+            r.plan["cross"] = False
+            r.cross_check = lambda *a: None
             r.distinguish = lambda best: self.fail("nothing to compare")
             r.evaluate_solvers(("a", "b"))
             self.assertEqual(voted, [False])
@@ -2374,7 +2388,7 @@ class Version45Tests(unittest.TestCase):
 
     def test_hybrid_needs_two_models(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r = make_run(tmp, "hybrid")
+            r = make_run(tmp, "hybrid", second_model=None)
             r.forced_profile = "hybrid"
             with self.assertRaises(SystemExit) as e:
                 r.phase_plan()
@@ -2856,6 +2870,59 @@ class Version45Tests(unittest.TestCase):
             self.assertEqual(kept, ["breaker_1:R1"])
             self.assertIn("breaker_1:R2", r.disputed)
             self.assertNotIn("breaker_1", r.disputed, "a split on R2 must not exclude approved R1 from the gate")
+
+    def test_heavy_is_removed_and_all_non_single_profiles_require_two_models(self):
+        self.assertNotIn("heavy", mihenk.PROFILES)
+        self.assertEqual(mihenk.DEFAULT_PLAN["profile"], "hybrid")
+        for prof in ("hybrid", "medium", "light", "review"):
+            self.assertTrue(mihenk.PROFILES[prof].get("pair"), prof)
+            with tempfile.TemporaryDirectory() as tmp:
+                r = make_run(tmp, profile=prof, model="srv/q", second_model=None)
+                r.forced_profile = prof
+                with self.assertRaises(SystemExit) as cm:
+                    r.phase_plan()
+                self.assertIn("requires two models", str(cm.exception))
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, profile="single", model="srv/q", second_model=None)
+            r.forced_profile = "single"
+            r.phase_plan()
+            self.assertEqual(r.plan["profile"], "single")
+
+    def test_review_profile_runs_two_models_on_reviewers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, profile="review", model="srv/q", second_model="srv/i")
+            r.forced_profile = "review"
+            r.phase_plan()
+            seen = []
+            r.assess = lambda *a, **k: 1
+            r.call = lambda role, *a, seat=0, **k: (seen.append((role, r.role_model(role, seat))), "")[1]
+            r.phase_review()
+            reviewers = sorted(m for role, m in seen if role == "reviewer")
+            self.assertEqual(reviewers, ["srv/i", "srv/q"])
+
+    def test_discover_second_model_from_server_and_opencode_config(self):
+        import http.server
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, profile="hybrid", model="colab/qwen4", second_model=None)
+            cfg_text = json.dumps({"providers": {"colab": {"models": {"qwen4": {}, "inkling": {}}}}})
+            self.assertEqual(r.discover_second_model(cfg_text), "colab/inkling")
+
+            class ModelsSrv(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"data": [{"id": "qwen4"}, {"id": "other2"}]}')
+                def log_message(self, *a):
+                    pass
+            srv = http.server.HTTPServer(("127.0.0.1", 0), ModelsSrv)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                r.upstream_url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+                self.assertEqual(r.discover_second_model(""), "colab/other2")
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

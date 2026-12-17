@@ -119,34 +119,35 @@ ROLE_MAX = {"reviewer": 3, "merger": 3, "reporter": 1, "checker": 3, "architect"
             "distinguisher": 3, "referee": 3, "arbiter": 3, "juror": 3}
 # Profiles: which roles a job uses, the most breaker rounds, and a shift added to every assessed thinking level.
 PROFILES = {
-    # ambiguity: a reader lists the sentences of the specification that can be read two ways before anyone writes
-    # code or tests; all roles share one model, so a misreading is otherwise shared by every voter (run 20261214)
-    "heavy":     {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1,
-                  "ambiguity": True},
     # hybrid: two models work side by side. Each writes a test from the specification and a solution; every test runs on
     # both solutions, each model tries to break the other's solution, and the tests, then a jury of both models, choose.
     # A verdict of a pair (arbiters, referees, jurors) counts only when the two models agree. The server holds one
     # model at a time, so jobs are grouped by model.
     "hybrid":    {"tester": True,  "solvers": 2, "breaker_rounds": 6, "architect": True,  "level_shift": 1,
                   "ambiguity": True, "pair": True, "cross": True},
-    "medium":     {"tester": True,  "solvers": 1, "breaker_rounds": 1, "architect": False, "level_shift": 0},
-    "light":    {"tester": True,  "solvers": 1, "breaker_rounds": 0, "architect": False, "level_shift": -1},
-    "review": {"tester": False, "solvers": 0, "breaker_rounds": 0, "architect": False, "level_shift": 0},
+    "medium":    {"tester": True,  "solvers": 1, "breaker_rounds": 1, "architect": False, "level_shift": 0,
+                  "pair": True},
+    "light":     {"tester": True,  "solvers": 1, "breaker_rounds": 0, "architect": False, "level_shift": -1,
+                  "pair": True},
+    "review":    {"tester": False, "solvers": 0, "breaker_rounds": 0, "architect": False, "level_shift": 0,
+                  "pair": True},
     # baseline: one solver and the existing basic test only, no other role (for measuring what the harness adds)
-    "single":      {"tester": False, "solvers": 1, "breaker_rounds": 0, "architect": False, "level_shift": 0,
-                 "baseline": True},
+    "single":    {"tester": False, "solvers": 1, "breaker_rounds": 0, "architect": False, "level_shift": 0,
+                  "baseline": True},
 }
-# Who does what in the hybrid profile when "role_models" does not say otherwise. A list gives each member of a pair its
-# own model: solver a/b, tester 1/2, odd/even breaker rounds, a worker's usual attempts / its attempt after the architect.
+# Who does what in two-model profiles when "role_models" does not say otherwise. A list gives each member of a pair its
+# own model: solver a/b, tester 1/2, odd/even breaker rounds, reviewers a/b, a worker's usual attempts / its attempt
+# after the architect.
 HYBRID_ROLES = {"tester": ("first", "second"), "solver": ("first", "second"), "breaker": ("first", "second"),
                 "worker": ("first", "second"), "architect": "second", "juror": ("first", "second"),
-                "arbiter": ("first", "second"), "referee": ("first", "second"), "checker": ("second", "first")}
+                "arbiter": ("first", "second"), "referee": ("first", "second"), "checker": ("second", "first"),
+                "reviewer": ("first", "second")}
 # The role behind a job given to Run.parallel, so that jobs can be grouped by model.
 JOB_ROLE = {"phase_tester": "tester", "run_second_tester": "tester", "run_modeler": "modeler", "run_solver": "solver",
             "improve_solver": "solver", "arbitrate": "arbiter", "settle_probe": "distinguisher",
             "probe_diff": "distinguisher", "model_probe": "distinguisher"}
 SWAP_WAIT_MIN = 10.0       # how long a role waits for its model to be loaded before it starts anyway
-DEFAULT_PLAN = {"profile": "heavy", **PROFILES["heavy"], "reason": "default"}
+DEFAULT_PLAN = {"profile": "hybrid", **PROFILES["hybrid"], "reason": "default"}
 
 
 def has_repeat_loop(text, min_len=40, max_len=400, repeats=4):
@@ -535,11 +536,8 @@ class Run:
         h = Path(self.cfg["harness_file"])
         self.harness2_file = str(h.with_name(h.stem + "_cross" + h.suffix))
         self.cfg.setdefault("test_timeout", 120)
-        if getattr(args, "profile", None) == "hybrid" and self.cfg.get("second_model"):
-            pick = {"first": self.cfg["model"], "second": self.cfg["second_model"]}
-            self.cfg["role_models"] = {
-                **{role: [pick[x] for x in who] if isinstance(who, tuple) else pick[who]
-                   for role, who in HYBRID_ROLES.items()}, **self.cfg.get("role_models", {})}
+        if getattr(args, "profile", None) != "single" and self.cfg.get("second_model"):
+            self.apply_second_model()
         stamp = time.strftime("%Y%m%d-%H%M%S")
         self.dir = Path(args.run_dir or Path.home() / "mihenk-runs" / stamp).resolve()
         self.work = self.dir / "work"
@@ -685,6 +683,14 @@ class Run:
         base = self.base_url(text)
         if base:
             self.upstream_url = base.group(1)
+        if self.forced_profile != "single" and not self.cfg.get("second_model"):
+            found = self.discover_second_model(text)
+            if found:
+                self.cfg["second_model"] = found
+                self.apply_second_model()
+                for role_model in self.role_model_names():
+                    text = self.ensure_model(text, role_model, self.cfg.get("context", 262144))
+                self.log(f"second model discovered: {found}")
         self.switch_model(self.cfg["model"])     # the slot count below is the loaded model's
         slots = self.slot_count()
         ctx_lim = int(self.cfg.get("context_parallel" if slots > 1 else "context", self.cfg.get("context", 262144)))
@@ -713,6 +719,46 @@ class Run:
         self.log(f"setup (mihenk {MIHENK_VERSION})", run_dir=str(self.dir), project=str(self.project),
                  model=self.cfg["model"], slots=slots, resume=resume)
         self.log_server()
+
+    def apply_second_model(self):
+        """Assign HYBRID_ROLES from cfg['model'] and cfg['second_model'] without overwriting explicit role_models."""
+        if not self.cfg.get("second_model"):
+            return
+        pick = {"first": self.cfg["model"], "second": self.cfg["second_model"]}
+        self.cfg["role_models"] = {
+            **{role: [pick[x] for x in who] if isinstance(who, tuple) else pick[who]
+               for role, who in HYBRID_ROLES.items()}, **self.cfg.get("role_models", {})}
+
+    def discover_second_model(self, text=""):
+        """Find a second ready model under the same provider: first on the live model server (/v1/models),
+        then in the OpenCode config (opencode.jsonc)."""
+        prov, _, first = self.cfg["model"].partition("/")
+        if not prov or not first:
+            return None
+        first_base = first.split("#")[0]
+        if self.upstream_url:
+            try:
+                with urllib.request.urlopen(self.upstream_url.rstrip("/") + "/models", timeout=10) as resp:
+                    rows = json.loads(resp.read().decode("utf-8", "replace")).get("data") or []
+                for row in rows:
+                    mid = (row.get("id") or "").strip()
+                    if mid and mid.split("#")[0] != first_base:
+                        return f"{prov}/{mid}"
+            except urllib.error.HTTPError as e:
+                e.close()
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        if text:
+            try:
+                cleaned = re.sub(r"//[^\n]*", "", text)
+                cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
+                models = ((json.loads(cleaned).get("providers") or {}).get(prov) or {}).get("models") or {}
+                for mid in models:
+                    if mid and mid.split("#")[0] != first_base:
+                        return f"{prov}/{mid}"
+            except (ValueError, TypeError, AttributeError):
+                pass
+        return None
 
     def base_url(self, text):
         """The baseURL of the run model's provider, outside comments."""
@@ -1569,9 +1615,9 @@ class Run:
         self.log(f"reader listed {items or 'some'} ambiguous sentence(s) in {out_file}")
 
     def warn_single_model(self):
-        """The heavy profile's independent voters are only independent if they think differently. With one model
-        for every role they share its misreadings (plan item 2.1); "role_models" gives roles other models."""
-        if self.plan.get("profile") != "heavy":
+        """Independent voters are only independent if they think differently. With one model for every role they
+        share its misreadings (plan item 2.1); "second_model" or "role_models" gives roles another model."""
+        if self.plan.get("baseline"):
             return
         models = {str(m).split("#")[0] for m in [self.cfg["model"], self.cfg["model_parallel"],
                                                  *self.role_model_names()]}
@@ -1628,15 +1674,20 @@ class Run:
                 j = json.loads(m[-1])
                 name, reason = j.get("profile"), j.get("reason", "")
             except (IndexError, ValueError):
-                name, reason = "heavy", "planner gave no readable answer"
+                name, reason = "hybrid", "planner gave no readable answer"
         if name not in PROFILES:
-            name, reason = "heavy", f"unknown profile {name!r}"
+            name, reason = "hybrid", f"unknown profile {name!r}"
         self.plan = {"profile": name, **PROFILES[name], "reason": reason}
-        if self.plan.get("pair") and not (self.two_models("arbiter") and self.two_models("referee")):
-            raise SystemExit("mihenk: the hybrid profile needs two models. Set \"second_model\" in mihenk.json, or lists "
-                             "of two models for \"arbiter\" and \"referee\" in \"role_models\".")
-        if self.existing_code() and self.plan["profile"] not in ("heavy", "hybrid"):
-            self.plan["solvers"] = 0      # light/medium edit in place; heavy still compares two independent branches
+        if self.plan.get("pair"):
+            ok = self.two_models("reviewer") if name == "review" else (
+                self.two_models("arbiter") and self.two_models("referee"))
+            if not ok:
+                raise SystemExit(
+                    f"mihenk: profile {name!r} requires two models (only 'single' runs on one model). "
+                    "Set \"second_model\" in mihenk.json, make a second model available on the model server or "
+                    "OpenCode config, or set two-model lists in \"role_models\".")
+        if self.existing_code() and self.plan["profile"] != "hybrid":
+            self.plan["solvers"] = 0      # light/medium edit in place; hybrid still compares two independent branches
         if "solvers" in self.cfg:
             self.plan["solvers"] = int(self.cfg["solvers"])
         self.log(f"profile {name}: {reason}", plan=self.plan)
@@ -1645,12 +1696,13 @@ class Run:
         return self.question or (self.work / ".mihenk" / "task.md").read_text()
 
     def phase_review(self):
-        """Profile review: two independent reviewers answer, a merger checks their disagreements."""
+        """Profile review: two independent reviewers (on the two models) answer, a merger checks their disagreements."""
         q = self.task_text()
         lvl = self.assess("reviewer", q, "review")
         self.parallel([(self.call, {"role": "reviewer", "workdir": self.work, "level": lvl, "title": f"reviewer {n}",
+                                    **self.seat("reviewer", i),
                                     "message": f"Question:\n{q}\n\nWrite your answer to `.mihenk/review-{n}.md`."})
-                       for n in ("a", "b")])
+                       for i, n in enumerate(("a", "b"))])
         self.call("merger", self.work, f"Question:\n{q}", "merger", level=lvl)
         ans = self.work / ".mihenk" / "answer.md"
         if ans.exists():
