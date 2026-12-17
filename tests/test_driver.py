@@ -1662,9 +1662,9 @@ class Version4Tests(unittest.TestCase):
             (r.dir / "log.txt").write_text("")
             r.warn_single_model()
             self.assertNotIn("one model", (r.dir / "log.txt").read_text())
-            self.assertEqual(mihenk.MIHENK_VERSION, "4.6")
+            self.assertEqual(mihenk.MIHENK_VERSION, "4.7")
             root = Path(mihenk.__file__).parent
-            self.assertIn("Version 4.6", (root / "README.md").read_text())
+            self.assertIn("Version 4.7", (root / "README.md").read_text())
             self.assertNotIn("65536", (root / "colab" / "connect.sh").read_text())
             self.assertIn("Save the first version", (root / "agents" / "mihenk-modeler.md").read_text())
 
@@ -2905,21 +2905,36 @@ class Version45Tests(unittest.TestCase):
         import threading
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp, profile="heavy", model="colab/qwen4", second_model=None)
-            cfg_text = json.dumps({"providers": {"colab": {"models": {"qwen4": {}, "inkling": {}}}}})
+            cfg_text = (
+                '// top comment\n'
+                '{\n'
+                '  "providers": {\n'
+                '    "colab": {\n'
+                '      "settings": {"baseURL": "https://example.trycloudflare.com/v1"}, /* inline */\n'
+                '      "models": {"qwen4": {}, "inkling": {},}\n'
+                '    }\n'
+                '  }\n'
+                '}\n'
+            )
             self.assertEqual(r.discover_second_model(cfg_text), "colab/inkling")
+
+            payload = [b'{"data": [{"id": "qwen4"}, {"id": "other2"}]}']
 
             class ModelsSrv(http.server.BaseHTTPRequestHandler):
                 def do_GET(self):
                     self.send_response(200)
                     self.end_headers()
-                    self.wfile.write(b'{"data": [{"id": "qwen4"}, {"id": "other2"}]}')
+                    self.wfile.write(payload[0])
                 def log_message(self, *a):
                     pass
             srv = http.server.HTTPServer(("127.0.0.1", 0), ModelsSrv)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
                 r.upstream_url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
-                self.assertEqual(r.discover_second_model(""), "colab/other2")
+                self.assertEqual(r.discover_second_model(cfg_text), "colab/other2")
+                # If the live server reports only one model, do not fall back to a stale model in opencode.jsonc
+                payload[0] = b'{"data": [{"id": "qwen4"}]}'
+                self.assertIsNone(r.discover_second_model(cfg_text))
             finally:
                 srv.shutdown()
                 srv.server_close()

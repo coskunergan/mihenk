@@ -1,6 +1,6 @@
 # Mihenk
 
-*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 4.6 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
+*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 4.7 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
 
 A harness that tests the code a **local** LLM says is "done". A Python script runs the loop; each role runs as an [OpenCode](https://opencode.ai) agent against an OpenAI-compatible model server (local GPU or Google Colab). The first target is embedded C: power-fail-safe storage on NOR flash.
 
@@ -152,7 +152,7 @@ Start it on a Colab L4:
 
 Details and measured speeds: [colab/README.md](colab/README.md) (Turkish).
 
-Status: the driver's own tests pass with stand-in models. A full run of the profile on a real task has not been scored yet, so it is not known whether it beats `heavy` or a single agent.
+Status: on the first full two-model run (`kvstore`, Qwen4 + Inkling 2 Mini on Colab L4, `--sandbox`), the kept solution climbed from `24/38` to `34/38` (`+10` hidden checks, 36 two-model verdicts, 31 model swaps). Version 4.7 makes two models the default for every profile except `single` and renames the top profile back to `heavy`.
 
 In every profile, a worker or the architect can report `TEST DEFECT: file:line — why` with the values it observed. Two referees then judge the check again, once, even if it was judged right before. If both agree, the tester repairs the test; a repair that loses checks or disables fault helpers is undone and the check leaves the gate.
 

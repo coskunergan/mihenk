@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-MIHENK_VERSION = "4.6"
+MIHENK_VERSION = "4.7"
 STATE_VERSION = 1        # layout of <run>/state.json, the checkpoint `mihenk.py resume` reads
 ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 35, "breaker": 35, "architect": 30, "referee": 20,
                 "assessor": 4, "planner": 4, "reviewer": 25, "merger": 25, "distinguisher": 30, "arbiter": 15,
@@ -731,7 +731,8 @@ class Run:
 
     def discover_second_model(self, text=""):
         """Find a second ready model under the same provider: first on the live model server (/v1/models),
-        then in the OpenCode config (opencode.jsonc)."""
+        then in the OpenCode config (opencode.jsonc). If the live server answers with a model list, that list is
+        authoritative so a stale model in opencode.jsonc is not picked when the server only serves one model."""
         prov, _, first = self.cfg["model"].partition("/")
         if not prov or not first:
             return None
@@ -739,18 +740,24 @@ class Run:
         if self.upstream_url:
             try:
                 with urllib.request.urlopen(self.upstream_url.rstrip("/") + "/models", timeout=10) as resp:
-                    rows = json.loads(resp.read().decode("utf-8", "replace")).get("data") or []
-                for row in rows:
-                    mid = (row.get("id") or "").strip()
-                    if mid and mid.split("#")[0] != first_base:
-                        return f"{prov}/{mid}"
+                    payload = json.loads(resp.read().decode("utf-8", "replace"))
+                rows = payload.get("data")
+                if isinstance(rows, list):
+                    for row in rows:
+                        mid = (row.get("id") or "").strip()
+                        if mid and mid.split("#")[0] != first_base:
+                            return f"{prov}/{mid}"
+                    return None
             except urllib.error.HTTPError as e:
                 e.close()
             except (OSError, ValueError, TypeError, AttributeError):
                 pass
         if text:
             try:
-                cleaned = re.sub(r"//[^\n]*", "", text)
+                cleaned = re.sub(
+                    r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/',
+                    lambda m: m.group(0) if m.group(0).startswith('"') else "",
+                    text, flags=re.S)
                 cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
                 models = ((json.loads(cleaned).get("providers") or {}).get(prov) or {}).get("models") or {}
                 for mid in models:

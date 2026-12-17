@@ -41,22 +41,22 @@ Herhangi bir projenin `mihenk.json` dosyasında (C, C++, Rust, ESP32 vb.) şu al
 }
 ```
 
-Örnek çalıştırma (önbellekten devam eder; sıfırdan başlatmak için `--no-cache` ekleyin):
+Tek modelli kurulumda yalnızca `--profile single` (ham tek ajan kıyaslaması) çalışır; `heavy`, `medium`, `light` ve `review` profilleri için aşağıdaki iki modelli kurulumu kullanın:
 
 ```bash
-python3 mihenk.py run /proje/yolu --profile heavy --minutes 0 --sandbox
+python3 mihenk.py run /proje/yolu --profile single --minutes 0 --sandbox
 ```
 
-## 4. İki model (hibrit profil)
+## 4. İki model (standart Mihenk: `heavy`, `medium`, `light`, `review`)
 
-`hybrid` profilinde Qwen4 ve Inkling 2 Mini birlikte çalışır: ikisi de test ve çözüm yazar, birbirinin kodunu sınar, sonucu birlikte seçer.
+Mihenk 4.7'de `single` dışındaki tüm profiller iki modelle (ör. Qwen4 + Inkling 2 Mini) çalışır. `heavy` profilinde iki model de test ve çözüm yazar, birbirinin kodunu sınar ve sonucu birlikte seçer.
 
 1. Defteri açıp L4 ile tek hücresini çalıştırın: https://colab.research.google.com/github/coskunergan/mihenk/blob/main/colab/qwen4_inkling_basalt_l4.ipynb
 2. Hücrenin yazdığı adresi bağlayın. `connect.sh` iki modeli de OpenCode ayarına ekler:
    ```bash
    bash colab/connect.sh https://XXXX.trycloudflare.com
    ```
-3. `mihenk.json` içine ikinci modeli ekleyin:
+3. `mihenk.json` içine ikinci modeli ekleyin (eklemezseniz de canlı sunucudan otomatik keşfedilir):
    ```json
    {
      "model": "colab/qwen4",
@@ -68,9 +68,9 @@ python3 mihenk.py run /proje/yolu --profile heavy --minutes 0 --sandbox
      "upstream_wait_minutes": 720
    }
    ```
-4. Başlatın:
+4. Başlatın (`--profile` verilmezse planlayıcı göreve göre `heavy`/`medium`/`light`/`review` seçer):
    ```bash
-   python3 mihenk.py run /proje/yolu --profile hybrid --minutes 0 --sandbox
+   python3 mihenk.py run /proje/yolu --profile heavy --minutes 0 --sandbox
    ```
 
 Hazır örnek ayar: `benchmark/kvstore/colab-hibrit.json` (`--config` ile verilir).
