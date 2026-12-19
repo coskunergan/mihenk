@@ -2,7 +2,7 @@
 # Kullanim:
 #   bash colab/connect.sh https://XXXX.trycloudflare.com
 #
-# Colab'daki qwen4_basalt_l4.ipynb (Hucre 2) ciktisindaki trycloudflare.com adresini
+# Colab'daki qwen4_inkling_basalt_l4.ipynb ciktisindaki trycloudflare.com adresini
 # ~/.config/opencode/opencode.jsonc dosyasindaki "colab" saglayicisina yazar ve
 # /health uzerinden baglantiyi dogrular. Sunucunun /v1/models listesindeki butun modeller (ornegin
 # qwen4 ve inkling) saglayiciya eklenir; daha once yazilmis model ayarlarina dokunulmaz.
