@@ -1662,9 +1662,9 @@ class Version4Tests(unittest.TestCase):
             (r.dir / "log.txt").write_text("")
             r.warn_single_model()
             self.assertNotIn("one model", (r.dir / "log.txt").read_text())
-            self.assertEqual(mihenk.MIHENK_VERSION, "4.8")
+            self.assertEqual(mihenk.MIHENK_VERSION, "4.9")
             root = Path(mihenk.__file__).parent
-            self.assertIn("Version 4.8", (root / "README.md").read_text())
+            self.assertIn("Version 4.9", (root / "README.md").read_text())
             self.assertIn("steps: 120", (root / "agents" / "mihenk-worker.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-architect.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-juror.md").read_text())
@@ -2943,6 +2943,55 @@ class Version45Tests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_rank_penalizes_timed_out_suite_behind_completing_solution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, profile="heavy", model="srv/q", second_model="srv/i")
+            r.known_totals = {"tester": 20855, "breaker_cross": 11357}
+            sol_a = Path(tmp) / "sol_a"
+            sol_b = Path(tmp) / "sol_b"
+            sol_a.mkdir()
+            sol_b.mkdir()
+            def fake_score(d, tests=None):
+                if d == sol_a:
+                    # Completed both suites with 23 individual rule failures
+                    return 2, 32214, [(f"tester:R{i}", "fail") for i in range(1, 24)]
+                # Timed out on both suites: only 2 bare file-level keys
+                return 2, 32214, [("tester", "timeout after 120 s"), ("breaker_cross", "timeout after 120 s")]
+            r.score = fake_score
+            key_a, _, _ = r.rank(sol_a)
+            key_b, _, _ = r.rank(sol_b)
+            self.assertEqual(key_a[0], 23)
+            self.assertEqual(key_b[0], 32212)
+            self.assertLess(key_a, key_b)
+
+    def test_fix_accepts_subrule_reveal_when_whole_suite_failed_before(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, profile="heavy", model="srv/q", second_model="srv/i")
+            r.known_totals = {"tester": 20855, "breaker_cross": 11357}
+            scores = [
+                # before edit: both suites timed out (32212 failing checks, bare file keys)
+                (2, 32214, [("tester", "timeout after 120 s"), ("breaker_cross", "timeout after 120 s")]),
+                # after edit: hang fixed, failing checks drop 32212 -> 3725 and sub-rules become visible
+                (28489, 32214, [
+                    ("breaker_cross:R1", "FAILED: R1"),
+                    ("breaker_cross:R3", "FAILED: R3"),
+                    ("breaker_cross:R4", "FAILED: R4"),
+                    ("breaker_cross:R5", "FAILED: R5"),
+                    ("breaker_cross:R12", "FAILED: R12"),
+                ]),
+            ]
+            r.score = lambda d, tests=None: scores.pop(0)
+            r.assess = lambda *a, **k: 2
+            def fake_call(role, workdir, *a, **k):
+                (workdir / r.cfg["editable"][0]).write_text("/* fixed hang */\n")
+                return "fixed hang"
+            r.call = fake_call
+            r.fix("tester", "timeout after 120 s", "- make test")
+            log = (r.dir / "log.txt").read_text()
+            self.assertIn("accepted: failing checks 32212 -> 3725", log)
+            self.assertNotIn("regression:", log)
+            self.assertNotIn("reverted:", log)
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-MIHENK_VERSION = "4.8"
+MIHENK_VERSION = "4.9"
 STATE_VERSION = 1        # layout of <run>/state.json, the checkpoint `mihenk.py resume` reads
 ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 55, "breaker": 35, "architect": 30, "referee": 20,
                 "assessor": 4, "planner": 4, "reviewer": 25, "merger": 25, "distinguisher": 30, "arbiter": 15,
@@ -1864,11 +1864,16 @@ class Run:
 
     def rank(self, d):
         """Ranking key of a solution: fewest failing rules first (one bug can fail thousands of checks in long
-        random sequences), then fewest failing checks, then highest pass ratio, then fastest runtime (seconds)."""
+        random sequences), then fewest failing checks, then highest pass ratio, then fastest runtime (seconds).
+        A multi-check suite that timed out or crashed without completing (bare test key in known_totals) counts
+        for all of its known checks so it never outranks a solution that ran the suite to completion."""
         t0 = time.time()
         p, t_, fails = self.score(d)
         elapsed = time.time() - t0
-        rules = len({k for k, _ in fails})
+        fail_keys = {k for k, _ in fails}
+        truncated = {k for k in fail_keys if ":" not in k and k in self.known_totals}
+        rules = (sum(max(1, self.known_totals[k]) for k in truncated)
+                 + sum(1 for k in fail_keys if k not in truncated and k.partition(":")[0] not in truncated))
         return (rules, t_ - p, -(p / max(t_, 1)), int(elapsed)), p, t_
 
     def evaluate_solvers(self, names):
@@ -2970,7 +2975,8 @@ class Run:
         after = total2 - a_pass
         changed = bool(git(self.work, "status", "--porcelain", "--", *self.cfg["editable"]).strip())
         no_test = key.startswith(("probe:", "goal"))
-        new_rules = {k for k, _ in fails} - before_rules
+        whole_before = {k for k in before_rules if ":" not in k}
+        new_rules = {k for k, _ in fails if k not in before_rules and k.partition(":")[0] not in whole_before}
         if new_rules:
             # one rule can fail thousands of checks, so a fix of it could hide a regression elsewhere:
             # a rule that passed before must still pass
