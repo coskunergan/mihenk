@@ -11,7 +11,7 @@ Mihenk'te `single` dışındaki tüm profiller (`heavy`, `medium`, `light`, `rev
 2. **Runtime → Change runtime type** bölümünden **L4** GPU seçip bağlanın.
 3. Defterdeki **tek kod hücresini** çalıştırın. Hücre sırayla:
    - Eksikse `Basalt-RTX40 v0.3.10`, Python bağımlılıkları, `cloudflared`, `Qwen4-35B-A3B-NVFP4.basalt` (33 GB) ve `Inkling-2-Mini-NVFP4-MX8.basalt` (18,3 GB) dosyalarını indirir,
-   - İki modeli Basalt sunucusunda başlatır, hız/araç testlerini yapar,
+   - İki modeli Basalt sunucusunda başlatır,
    - Cloudflare tünelini kurar, canlı `"OK"` doğrulamasını kendisi yapar ve ekrana tek satırlık yerel bağlantı komutunu basar. Adres ayrıca `/content/tunnel_url.txt` dosyasına yazılır; çıktıda göremezseniz Colab Terminal'inde `cat /content/tunnel_url.txt` yeterlidir.
 4. Hücreyi **durdurmayın**; tünel kopsa bile otomatik yeni tünel açar. Aynı L4 oturumunda hücreyi tekrar çalıştırırsanız modelleri yeniden indirmez.
 
