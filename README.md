@@ -1,6 +1,6 @@
 # Mihenk
 
-*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 4.7 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
+*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 4.8 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
 
 A harness that tests the code a **local** LLM says is "done". A Python script runs the loop; each role runs as an [OpenCode](https://opencode.ai) agent against an OpenAI-compatible model server (local GPU or Google Colab). The first target is embedded C: power-fail-safe storage on NOR flash.
 

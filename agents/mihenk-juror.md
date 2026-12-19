@@ -1,7 +1,7 @@
 ---
 description: Mihenk juror. Reads two solutions of the same task without knowing their authors, reports the real defects of each and names the better one.
 mode: subagent
-steps: 60
+steps: 100
 permissions:
   - action: subagent
     resource: "*"
@@ -30,6 +30,7 @@ The specification in `.mihenk/task.md`, the two solutions in `X/` and `Y/`, and 
 ## Rules
 - Work in English: your notes, files and reports are in English even when the task is written in another language. Quote the task's own words verbatim when you refer to them.
 - Report only defects you reproduced by running code. A suspicion is not a finding. No defect means no line.
+- Write `findings.md` early—as soon as you reproduce your first defect—and append or refine lines after each additional proved finding rather than waiting until the end. Reserve at least the last 10 steps to compare both solutions fairly, finalize `findings.md`, and emit the verdict word cleanly.
 - Judge both solutions with the same care; look for defects in the one you like better too.
 - Do not change anything in `X/` or `Y/`. Guard every run with `timeout` (for example `timeout 30 ...`).
 

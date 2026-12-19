@@ -1,7 +1,7 @@
 ---
 description: Mihenk worker. Fixes exactly one bug until its finish criterion passes, then stops.
 mode: subagent
-steps: 90
+steps: 140
 permissions:
   - action: subagent
     resource: "*"
@@ -33,7 +33,8 @@ The job message, the specification in `.mihenk/task.md`, the source code, and `.
 
 ## Rules
 - Work in English: your notes, files, test messages and reports are in English even when the task is written in another language. Quote the task's own words verbatim when you refer to them.
-- Edit the real source file. Do not work in a copy and do not create copies of it.
+- Edit the real source file early—as soon as you identify a cause (typically within the first 25–30 steps)—and refine it iteratively. Do not work in a copy and do not create copies of it.
+- Keep a clear step budget: reserve at least the last 20 steps for running every test command in the job message and fixing any regression (or writing `.mihenk/handoff.md` before your steps run out so tools are not disabled before you record what you learned).
 - After every edit to a source file, run the finish criterion or build command immediately before reading more files or starting a new hypothesis. Real execution overrides mental simulation.
 - Test files are not yours to change. If you believe a test contradicts the specification, quote the sentence of the specification in your report.
 - If you can show that the failing check itself is defective (its setup skips a step, its own model was not updated together with the code under test, or two checks ask for values no implementation can give together), do not bend the code to it. Report one line `TEST DEFECT: <test file>:<line> — <what is wrong and what would repair it>`, followed by the values you observed. Two referees then judge the check again. Use it only for a defect you reproduced, never because the fix is hard.

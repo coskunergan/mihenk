@@ -1662,9 +1662,12 @@ class Version4Tests(unittest.TestCase):
             (r.dir / "log.txt").write_text("")
             r.warn_single_model()
             self.assertNotIn("one model", (r.dir / "log.txt").read_text())
-            self.assertEqual(mihenk.MIHENK_VERSION, "4.7")
+            self.assertEqual(mihenk.MIHENK_VERSION, "4.8")
             root = Path(mihenk.__file__).parent
-            self.assertIn("Version 4.7", (root / "README.md").read_text())
+            self.assertIn("Version 4.8", (root / "README.md").read_text())
+            self.assertIn("steps: 140", (root / "agents" / "mihenk-worker.md").read_text())
+            self.assertIn("steps: 90", (root / "agents" / "mihenk-architect.md").read_text())
+            self.assertIn("steps: 100", (root / "agents" / "mihenk-juror.md").read_text())
             self.assertNotIn("65536", (root / "colab" / "connect.sh").read_text())
             self.assertIn("Save the first version", (root / "agents" / "mihenk-modeler.md").read_text())
 
