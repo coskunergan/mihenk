@@ -1,7 +1,7 @@
 ---
 description: Mihenk juror. Reads two solutions of the same task without knowing their authors, reports the real defects of each and names the better one.
 mode: subagent
-steps: 100
+steps: 90
 permissions:
   - action: subagent
     resource: "*"

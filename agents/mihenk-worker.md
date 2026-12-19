@@ -1,7 +1,7 @@
 ---
 description: Mihenk worker. Fixes exactly one bug until its finish criterion passes, then stops.
 mode: subagent
-steps: 140
+steps: 120
 permissions:
   - action: subagent
     resource: "*"

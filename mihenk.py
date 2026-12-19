@@ -43,9 +43,9 @@ from pathlib import Path
 
 MIHENK_VERSION = "4.8"
 STATE_VERSION = 1        # layout of <run>/state.json, the checkpoint `mihenk.py resume` reads
-ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 35, "breaker": 35, "architect": 30, "referee": 20,
+ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 55, "breaker": 35, "architect": 30, "referee": 20,
                 "assessor": 4, "planner": 4, "reviewer": 25, "merger": 25, "distinguisher": 30, "arbiter": 15,
-                "checker": 15, "juror": 25, "reporter": 10, "coder": 180, "modeler": 35, "reader": 20}  # minutes
+                "checker": 15, "juror": 35, "reporter": 10, "coder": 180, "modeler": 35, "reader": 20}  # minutes
 # Roles whose time limit also follows their thinking budget: a level-4 architect may think 6 x 32K tokens, which
 # takes 32 minutes at 100 tok/s, so a fixed 30-minute limit cut it off before it wrote anything (run 20261214).
 BUDGET_TIMEOUT_ROLES = ("architect",)

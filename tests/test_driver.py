@@ -1665,9 +1665,11 @@ class Version4Tests(unittest.TestCase):
             self.assertEqual(mihenk.MIHENK_VERSION, "4.8")
             root = Path(mihenk.__file__).parent
             self.assertIn("Version 4.8", (root / "README.md").read_text())
-            self.assertIn("steps: 140", (root / "agents" / "mihenk-worker.md").read_text())
+            self.assertIn("steps: 120", (root / "agents" / "mihenk-worker.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-architect.md").read_text())
-            self.assertIn("steps: 100", (root / "agents" / "mihenk-juror.md").read_text())
+            self.assertIn("steps: 90", (root / "agents" / "mihenk-juror.md").read_text())
+            self.assertGreaterEqual(mihenk.ROLE_TIMEOUT["worker"], 55)
+            self.assertGreaterEqual(mihenk.ROLE_TIMEOUT["juror"], 35)
             self.assertNotIn("65536", (root / "colab" / "connect.sh").read_text())
             self.assertIn("Save the first version", (root / "agents" / "mihenk-modeler.md").read_text())
 
