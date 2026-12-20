@@ -41,11 +41,12 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-MIHENK_VERSION = "4.9"
+MIHENK_VERSION = "5.0"
 STATE_VERSION = 1        # layout of <run>/state.json, the checkpoint `mihenk.py resume` reads
 ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 55, "breaker": 35, "architect": 30, "referee": 20,
                 "assessor": 4, "planner": 4, "reviewer": 25, "merger": 25, "distinguisher": 30, "arbiter": 15,
-                "checker": 15, "juror": 35, "reporter": 10, "coder": 180, "modeler": 35, "reader": 20}  # minutes
+                "checker": 15, "juror": 35, "reporter": 10, "coder": 180, "modeler": 35, "reader": 20,
+                "mutator": 25}  # minutes
 # Roles whose time limit also follows their thinking budget: a level-4 architect may think 6 x 32K tokens, which
 # takes 32 minutes at 100 tok/s, so a fixed 30-minute limit cut it off before it wrote anything (run 20261214).
 BUDGET_TIMEOUT_ROLES = ("architect",)
@@ -98,7 +99,7 @@ SOLVER_FOCUS = {
 BUDGET_LEVELS = [2000, 4000, 8000, 16000, 32000]
 ROLE_START = {"tester": 2, "solver": 2, "worker": 2, "breaker": 2, "architect": 3, "referee": 2, "assessor": 0,
               "planner": 1, "distinguisher": 2, "arbiter": 2, "checker": 2, "reviewer": 2, "merger": 2,
-              "reporter": 1, "coder": 2, "modeler": 2, "reader": 2, "juror": 2}
+              "reporter": 1, "coder": 2, "modeler": 2, "reader": 2, "juror": 2, "mutator": 2}
 # Hard coding, testing, and specification-judgment roles never start below level 2 (8k/request), and heavy profile's
 # level_shift (+1) pushes them to at least level 3 (16k/request; architect reaches level 4 = 32k/request).
 # A job's total thinking across all its requests is capped at JOB_FACTOR x its per-request budget. After that every
@@ -112,11 +113,11 @@ REF_TPS = 100.0         # reference single-slot token speed (tok/s) for ROLE_TIM
 MAX_TIMEOUT_SCALE = 3.0  # cap dynamic role timeout stretch on slower or multi-slot servers
 ROLE_MIN = {"tester": 2, "solver": 2, "modeler": 2, "worker": 2, "breaker": 2, "distinguisher": 2,
             "architect": 3, "referee": 2, "arbiter": 2, "checker": 2, "coder": 2, "reviewer": 1, "merger": 1,
-            "reader": 2, "juror": 2}
+            "reader": 2, "juror": 2, "mutator": 2}
 ROLE_MAX = {"reviewer": 3, "merger": 3, "reporter": 1, "checker": 3, "architect": 4, "reader": 3,
             # level 4 is reserved for the architect; all other core roles can scale up to level 3 (16k/request)
             "worker": 3, "solver": 3, "tester": 3, "coder": 3, "modeler": 3, "breaker": 3,
-            "distinguisher": 3, "referee": 3, "arbiter": 3, "juror": 3}
+            "distinguisher": 3, "referee": 3, "arbiter": 3, "juror": 3, "mutator": 3}
 # Profiles: which roles a job uses, the most breaker rounds, and a shift added to every assessed thinking level.
 PROFILES = {
     # heavy: two models work side by side. Each writes a test from the specification and a solution; every test runs on
@@ -141,7 +142,7 @@ PROFILES = {
 HYBRID_ROLES = {"tester": ("first", "second"), "solver": ("first", "second"), "breaker": ("first", "second"),
                 "worker": ("first", "second"), "architect": "second", "juror": ("first", "second"),
                 "arbiter": ("first", "second"), "referee": ("first", "second"), "checker": ("second", "first"),
-                "reviewer": ("first", "second")}
+                "reviewer": ("first", "second"), "mutator": ("first", "second")}
 # The role behind a job given to Run.parallel, so that jobs can be grouped by model.
 JOB_ROLE = {"phase_tester": "tester", "run_second_tester": "tester", "run_modeler": "modeler", "run_solver": "solver",
             "improve_solver": "solver", "arbitrate": "arbiter", "settle_probe": "distinguisher",
@@ -536,6 +537,12 @@ class Run:
         h = Path(self.cfg["harness_file"])
         self.harness2_file = str(h.with_name(h.stem + "_cross" + h.suffix))
         self.cfg.setdefault("test_timeout", 120)
+        # mutation testing (5.0, experimental): rounds of small deliberate faults in the solution; a fault no test
+        # notices shows a blind spot of the tests, and the tester writes a check for it. 0 = off, the 4.9 behaviour.
+        self.cfg.setdefault("mutation_rounds", 0)
+        self.cfg.setdefault("mutation_count", 25)       # mutants the mutator writes per round
+        self.cfg.setdefault("mutation_batch", 5)        # surviving mutants per tester job
+        self.cfg.setdefault("mutation_max_survivors", 15)
         if getattr(args, "profile", None) != "single" and self.cfg.get("second_model"):
             self.apply_second_model()
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -596,6 +603,9 @@ class Run:
         self.breaker_stuck_streak = 0    # breaker bugs given up on in a row; a fixed one resets it
         self.breaker_started = None      # run minute of the first breaker round
         self.resume_notes = []           # one line per resume, for the log and the final report
+        self.mutation_round = 0          # mutation rounds started
+        self.mutation_log = []           # one line per mutation round, for the final report
+        self.mutation_noted = False      # the "mutation testing off" line was logged
         # the arguments as given, with absolute paths, so `mihenk.py resume` can rebuild the run
         self.run_args = {"project": str(self.project), "config": str(self.cfg_path), "run_dir": str(self.dir),
                          "minutes": args.minutes, "sandbox": bool(args.sandbox), "score_cmd": args.score_cmd,
@@ -3303,6 +3313,10 @@ class Run:
             max_rounds = max(1, int(self.plan.get("breaker_rounds", 6)))
             done = (self.breaker_round > self.plan.get("breaker_rounds", 6) or self.clean_rounds >= 2
                     or self.breakers_exhausted())
+            if self.mutation_due(done):
+                self.phase_mutation(self.mutation_round + 1)
+                self.save_state("loop")
+                continue
             if done:
                 if not self.plan.get("baseline") and not self.goal_checked:
                     self.set_stage("goal-check", 94, "verifying full specification coverage")
@@ -3347,6 +3361,295 @@ class Run:
             self.log(f"stopping breaker rounds: breaker_max_minutes ({cap}) used")
             return True
         return False
+
+    # ---------- mutation testing (5.0, experimental) ----------
+    def mutation_due(self, done):
+        """Is a mutation round due now? Every test passes when the loop asks. Round 1 runs the first time every test
+        passes, each later round when the breaker rounds are over, before the goal check. "mutation_rounds": 0 in
+        mihenk.json (the default) turns it off: no role is called and nothing else changes."""
+        rounds = int(self.cfg.get("mutation_rounds", 0) or 0)
+        if rounds <= 0:
+            if not self.mutation_noted:
+                self.mutation_noted = True
+                self.log("mutation testing: off (mutation_rounds 0)")
+            return False
+        if self.mutation_round >= rounds or self.minutes_left() < 30:
+            return False
+        return self.mutation_round == 0 or done
+
+    def changed_lines(self, limit=400):
+        """Lines of the editable files that accepted fixes added or changed since the chosen solution came in, as
+        "file:line: text". Faults there are the most likely to slip through: the tests were written before them."""
+        sol = git(self.work, "log", "--format=%H", "-n", "1", "--grep", "^mihenk: solver ").strip()
+        if not sol:
+            return []
+        diff = git(self.work, "diff", "-U0", sol, "HEAD", "--", *self.cfg["editable"])
+        lines, file, n = [], None, 0
+        for ln in diff.splitlines():
+            if ln.startswith("+++ "):
+                file = ln[6:] if ln.startswith("+++ b/") else None
+            elif ln.startswith("@@"):
+                m = re.search(r"\+(\d+)", ln)
+                n = int(m.group(1)) if m else 0
+            elif ln.startswith("+") and file:
+                if ln[1:].strip():
+                    lines.append(f"{file}:{n}: {ln[1:].strip()}")
+                n += 1
+        return lines[:limit]
+
+    @staticmethod
+    def parse_mutants(text):
+        """The mutator's JSON list; a code fence or words around it are ignored."""
+        m = re.search(r"\[.*\]", text or "", re.S)
+        if not m:
+            return []
+        try:
+            data = json.loads(m.group(0))
+        except ValueError:
+            return []
+        return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+
+    def place_mutants(self, raw, changed):
+        """Mutants that can be applied: an editable file, a real change, and an original text found in that file
+        (the occurrence nearest to the line the mutator named). Returns (mutants, reasons for the rest)."""
+        out, skipped, seen = [], {}, set()
+        changed_at = {(c.split(":", 2)[0], int(c.split(":", 2)[1])) for c in changed}
+        for i, m in enumerate(raw, 1):
+            f, orig, mut = str(m.get("file", "")), str(m.get("original", "")), str(m.get("mutated", ""))
+            why = None
+            if f not in self.cfg["editable"] or not (self.work / f).exists():
+                why = "not an editable file"
+            elif not orig.strip() or orig == mut:
+                why = "no change"
+            if why is None:
+                src = (self.work / f).read_text(errors="replace")
+                pos = [k.start() for k in re.finditer(re.escape(orig), src)]
+                if not pos:
+                    why = "original text not in the file"
+            if why:
+                skipped[why] = skipped.get(why, 0) + 1
+                continue
+            try:
+                line = int(m.get("line") or 0)
+            except (TypeError, ValueError):
+                line = 0
+            at = min(pos, key=lambda k: abs(src.count("\n", 0, k) + 1 - line))
+            if (f, at, mut) in seen:
+                skipped["duplicate"] = skipped.get("duplicate", 0) + 1
+                continue
+            seen.add((f, at, mut))
+            first = src.count("\n", 0, at) + 1
+            span = range(first, first + orig.count("\n") + 1)
+            out.append({"id": str(m.get("id") or f"M{i}"), "file": f, "pos": at, "line": first,
+                        "original": orig, "mutated": mut, "spec_clause": str(m.get("spec_clause", ""))[:300],
+                        "expected_effect": str(m.get("expected_effect", ""))[:300],
+                        "changed": any((f, k) in changed_at for k in span)})
+        return out[:int(self.cfg.get("mutation_count", 25))], skipped
+
+    def mutant_dir(self, m):
+        """A copy of the workspace with one mutant applied (no .git, so no role or commit can reach it)."""
+        d = self.dir / "mutants" / re.sub(r"[^\w.-]", "_", m["id"])
+        shutil.rmtree(d, ignore_errors=True)
+        shutil.copytree(self.work, d, ignore=self.ws_ignore())
+        src = (d / m["file"]).read_text(errors="replace")
+        (d / m["file"]).write_text(src[:m["pos"]] + m["mutated"] + src[m["pos"] + len(m["original"]):])
+        return d
+
+    def mutant_limits(self, tests):
+        """A time limit per test for mutated code: five times its time on the accepted code, at least 10 s, at most
+        test_timeout. A mutant that loops forever would otherwise cost test_timeout for every test."""
+        limits = {}
+        for name, cmd in tests:
+            t = time.time()
+            try:
+                run_cmd(cmd, cwd=self.work, timeout=self.cfg["test_timeout"])
+            except subprocess.TimeoutExpired:
+                pass
+            limits[name] = min(float(self.cfg["test_timeout"]), max(10.0, 5 * (time.time() - t)))
+        return limits
+
+    def mutant_status(self, d, tests, base, limits):
+        """What the tests say about mutated code in d: "killed" (a check that passes on the accepted code fails, or a
+        test that passes there exits with an error), "crashed" (a test died of a signal), "timeout", "invalid" (it
+        does not build) or "survived" (every test still passes). base: failing keys on the accepted code."""
+        crashed = timed_out = False
+        for name, cmd in tests:
+            if name in self.disputed:
+                continue
+            try:
+                p = run_cmd(cmd, cwd=d, timeout=limits.get(name, self.cfg["test_timeout"]))
+                out, code = p.stdout + p.stderr, p.returncode
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                continue
+            fails = [f"{name}:{r}" for r, _ in FAILED.findall(out)]
+            new = [k for k in fails if k not in base and k not in self.disputed]
+            if new:
+                return "killed", new[0]
+            if code < 0 or code >= 128:
+                crashed = True
+            elif code != 0 and not fails and name not in base:
+                if not PASSED.search(out) and re.search(r"\berror\b", out, re.I):
+                    return "invalid", name
+                return "killed", name
+        return ("crashed" if crashed else "timeout" if timed_out else "survived"), None
+
+    def mutator_message(self, n, changed):
+        files = ", ".join(f"`{f}`" for f in self.cfg["editable"])
+        return (f"Write {int(self.cfg.get('mutation_count', 25))} mutants of {files} to `.mihenk/mutants.json`.\n"
+                f"Lines that accepted fixes changed are listed in `.mihenk/changed_lines.txt` "
+                f"({len(changed)} lines); take at least half of the mutants from them"
+                + (" (the list is empty: spread the mutants over the whole code)" if not changed else "")
+                + f".\nThe tests are: {', '.join(c for _, c in self.collect_tests(self.work))}\n"
+                + self.ambiguity_note("tester"))
+
+    def tester_mutant_message(self, batch, file, feedback=""):
+        lines = []
+        for m in batch:
+            lines.append(f"{m['id']}  {m['file']} line {m['line']}\n    original: {m['original'].strip()[:400]}\n"
+                         f"    mutated:  {m['mutated'].strip()[:400]}\n"
+                         + (f"    specification: {m['spec_clause']}\n" if m["spec_clause"] else "")
+                         + (f"    effect: {m['expected_effect']}\n" if m["expected_effect"] else ""))
+        return ("The following mutants of the solution survived: every existing test still passes when the code "
+                "contains them. Each one is a fault the tests cannot see.\n\n" + "\n".join(lines) +
+                f"\nWrite one new test file `{file}` with a check for each mutant that FAILS on the mutated code and "
+                f"PASSES on code that follows the specification. Take every expected value from the specification "
+                f"(`.mihenk/task.md`), never from what the current code happens to do. If the specification does not "
+                f"decide the behaviour a mutant changes, write no check for it and say why in one line. Use the "
+                f"harness `{self.cfg['harness_file']}` and the style of the existing tests; change no other file.\n"
+                f"It is built and run with: {self.test_cmd(file)}\n" + self.ambiguity_note("tester")
+                + (f"\nAn earlier attempt did not work:\n{feedback}\n" if feedback else ""))
+
+    def phase_mutation(self, n):
+        """One mutation round: the mutator writes small faults, the driver runs every test on each, and the tester
+        writes checks that kill the survivors. A new check that fails on the accepted code goes to the referees like
+        a breaker's check; a right one becomes the next bug."""
+        rounds = int(self.cfg.get("mutation_rounds", 0))
+        self.mutation_round = n
+        self.set_stage("mutation", 75, f"round {n}/{rounds}")
+        self.log(f"mutation {n}: start")
+        changed = self.changed_lines()
+        box = self.dir / f"mutator_{n}"
+        shutil.rmtree(box, ignore_errors=True)
+        shutil.copytree(self.work, box, ignore=self.ws_ignore())
+        (box / ".mihenk").mkdir(exist_ok=True)
+        (box / ".mihenk" / "changed_lines.txt").write_text("\n".join(changed) + "\n" if changed else "(none)\n")
+        target = box / ".mihenk" / "mutants.json"
+        target.unlink(missing_ok=True)
+        out = self.call("mutator", box, self.mutator_message(n, changed), f"mutator {n}", deliverable=target,
+                        **self.seat("mutator", n - 1))
+        raw = self.parse_mutants(target.read_text(errors="replace") if target.exists() else out)
+        mutants, skipped = self.place_mutants(raw, changed)
+        shutil.rmtree(box, ignore_errors=True)
+        (self.dir / f"mutants_{n}.json").write_text(json.dumps(mutants, indent=1))   # kept for later study
+        if not mutants:
+            line = f"round {n}: no usable mutant ({len(raw)} written, skipped {skipped or '-'})"
+            self.mutation_log.append(line)
+            self.log(f"mutation {line}")
+            return
+        tests = self.collect_tests(self.work)
+        base = {k for k, _ in self.score(self.work)[2]}
+        limits = self.mutant_limits(tests)
+        status = {}
+        for m in mutants:
+            d = self.mutant_dir(m)
+            status[m["id"]], by = self.mutant_status(d, tests, base, limits)
+            shutil.rmtree(d, ignore_errors=True)
+            self.log(f"mutant {m['id']} {m['file']}:{m['line']}{' (changed line)' if m['changed'] else ''}: "
+                     f"{status[m['id']]}" + (f" by {by}" if by and status[m["id"]] == "killed" else ""))
+        count = {s: sum(1 for v in status.values() if v == s)
+                 for s in ("killed", "crashed", "timeout", "invalid", "survived")}
+        valid = len(mutants) - count["invalid"]
+        survivors = [m for m in mutants if status[m["id"]] == "survived"]
+        for m in mutants:
+            m["status"] = status[m["id"]]
+        (self.dir / f"mutants_{n}.json").write_text(json.dumps(mutants, indent=1))
+        self.log(f"mutation {n}: {len(mutants)} mutants ({sum(m['changed'] for m in mutants)} from changed lines), "
+                 f"{count['killed']} killed, {count['crashed']} crashed, {count['timeout']} timed out, "
+                 f"{count['invalid']} do not build, {count['survived']} survived"
+                 + (f"; skipped {skipped}" if skipped else ""), **count)
+        killed_now, found = self.kill_survivors(n, survivors[:int(self.cfg.get("mutation_max_survivors", 15))],
+                                                base, limits)
+        score = (valid - len(survivors) + len(killed_now)) / valid if valid else 0.0
+        line = (f"round {n}: {len(mutants)} mutants, {count['survived']} survived the tests, the new tests kill "
+                f"{len(killed_now)} of them; mutation score {score:.0%}; "
+                + (f"bugs found: {', '.join(found)}" if found else "no bug found in the solution"))
+        self.mutation_log.append(line)
+        self.log(f"mutation {line}")
+
+    def kill_survivors(self, n, survivors, base, limits):
+        """The tester writes checks for the surviving mutants, a few at a time, two attempts per batch. A test file
+        stays if it kills at least one of its mutants or fails on the accepted code (then the referees judge it). Returns (ids killed, keys of right failing checks)."""
+        suffix = Path(self.cfg["tester_file"]).suffix
+        parent = Path(self.cfg["tester_file"]).parent
+        size = max(1, int(self.cfg.get("mutation_batch", 5)))
+        killed, new_files = [], []
+        for b in range(0, len(survivors), size):
+            if self.minutes_left() < 20:
+                break
+            batch = survivors[b:b + size]
+            file = str(parent / f"breaker_m{n}{chr(ord('a') + b // size)}{suffix}")
+            if not fnmatch.fnmatch(file, self.cfg["breaker_glob"]):
+                self.log(f"mutation {n}: {file} does not match breaker_glob; no tests for the survivors")
+                break
+            feedback = ""
+            for attempt in (1, 2):
+                before = set(git(self.work, "ls-files", "--others", "--exclude-standard").split())
+                self.call("tester", self.work, self.tester_mutant_message(batch, file, feedback),
+                          f"mutation {n} tests {b // size + 1}" + (" again" if attempt > 1 else ""),
+                          **self.seat("tester", n - 1))
+                undone = self.revert_tracked()
+                if undone:
+                    self.log(f"mutation {n}: the tester changed {undone[:5]}; reverted")
+                for f in set(git(self.work, "ls-files", "--others", "--exclude-standard").split()) - before:
+                    if f != file and any(fnmatch.fnmatch(f, g) for g in (self.cfg["breaker_glob"],
+                                                                          self.cfg["tester_file"])):
+                        (self.work / f).unlink(missing_ok=True)
+                if not (self.work / file).exists():
+                    feedback = f"`{file}` was not written."
+                    continue
+                cmd = self.test_cmd(file)
+                one = [(Path(file).stem, cmd)]
+                t = time.time()
+                try:
+                    r = run_cmd(cmd, cwd=self.work, timeout=self.cfg["test_timeout"])
+                    out, code = r.stdout + r.stderr, r.returncode
+                except subprocess.TimeoutExpired:
+                    out, code = "timeout", 124
+                took = time.time() - t
+                if code != 0 and not FAILED.search(out) and not PASSED.search(out):
+                    (self.work / file).unlink()
+                    feedback = f"`{file}` does not build or run:\n{out[-2000:]}"
+                    continue
+                own = {f"{Path(file).stem}:{k}" for k, _ in FAILED.findall(out)} | ({Path(file).stem} if code else set())
+                lim = {Path(file).stem: min(float(self.cfg["test_timeout"]), max(10.0, 5 * took))}
+                hit = []
+                for m in batch:
+                    d = self.mutant_dir(m)
+                    shutil.copy(self.work / file, d / file)
+                    if self.mutant_status(d, one, base | own, lim)[0] == "killed":
+                        hit.append(m["id"])
+                    shutil.rmtree(d, ignore_errors=True)
+                if not hit and not own:
+                    (self.work / file).unlink()
+                    feedback = (f"`{file}` passes on every one of these mutants too (output on the accepted code:\n"
+                                f"{out[-1500:]})")
+                    continue
+                # a check that fails on the accepted code is kept even if it kills no mutant: the referees judge it
+                git(self.work, "add", "--", file)
+                git(self.work, "commit", "-qm", f"mihenk: mutation {n} tests ({', '.join(hit) or 'no kill'})")
+                self.log(f"mutation {n}: {file} kills {', '.join(hit) or 'none of its mutants'}"
+                         + (f"; fails on the accepted code: {', '.join(sorted(own))}" if own else ""))
+                killed += hit
+                new_files.append(file)
+                break
+            else:
+                self.log(f"mutation {n}: no test kills {', '.join(m['id'] for m in batch)}")
+        if not new_files:
+            return killed, []
+        stems = {Path(f).stem for f in new_files}
+        fails = [(k, t) for k, t in self.score(self.work)[2] if k.split(":")[0] in stems]
+        return killed, (self.validate_all(fails) if fails else [])
 
     def main(self):
         self.setup()
@@ -3458,7 +3761,8 @@ class Run:
               "breaker_started": self.breaker_started, "breaker_log": self.breaker_log,
               "resume_notes": self.resume_notes, "rechecked": sorted(self.rechecked),
               "regression_blocks": self.regression_blocks, "model_use": self.model_use,
-              "swaps": self.swaps, "swap_seconds": self.swap_seconds, "pair_log": self.pair_log}
+              "swaps": self.swaps, "swap_seconds": self.swap_seconds, "pair_log": self.pair_log,
+              "mutation_round": self.mutation_round, "mutation_log": self.mutation_log}
         tmp = self.dir / "state.json.tmp"
         tmp.write_text(json.dumps(st, indent=1))
         os.replace(tmp, self.dir / "state.json")
@@ -3512,12 +3816,14 @@ class Run:
         self.swaps = int(st.get("swaps", 0))
         self.swap_seconds = float(st.get("swap_seconds", 0.0))
         self.pair_log = list(st.get("pair_log", []))
+        self.mutation_round = int(st.get("mutation_round", 0))     # a 4.9 checkpoint has neither field
+        self.mutation_log = list(st.get("mutation_log", []))
         known = {"state_version", "mihenk_version", "driver", "phase", "stage", "progress", "elapsed_minutes", "head",
                  "args", "attempts", "stuck", "disputed", "validated", "level", "extra_bugs", "extra_meta",
                  "active_bug", "vote_log", "goal_checked", "worker_calls", "plan", "known_totals", "clean_rounds",
                  "breaker_round", "net_errors", "breaker_bugs", "breaker_stuck_streak", "breaker_started",
                  "breaker_log", "resume_notes", "rechecked", "regression_blocks", "model_use", "swaps",
-                 "swap_seconds", "pair_log"}
+                 "swap_seconds", "pair_log", "mutation_round", "mutation_log"}
         unknown = sorted(set(st) - known)
         if unknown:
             self.log(f"WARNING: state.json has fields this driver does not know (ignored): {unknown}")
@@ -3576,6 +3882,8 @@ class Run:
                  + (f"Vote / settle decisions:\n" + "\n".join(f"- {x}" for x in self.vote_log) + "\n"
                     if self.vote_log else "")
                  + ("Resumed:\n" + "\n".join(f"- {x}" for x in self.resume_notes) + "\n" if self.resume_notes else "")
+                 + ("Mutation testing (experimental):\n" + "\n".join(f"- {x}" for x in self.mutation_log) + "\n"
+                    if self.mutation_log else "")
                  + f"Commits:\n{git(self.work, 'log', '--oneline', f'{start}..HEAD')[:3000]}\n"
                  f"Diff summary:\n{git(self.work, 'diff', '--stat', start, 'HEAD')[:2000]}")
         self.call("reporter", self.work, f"Facts of this run:\n{facts}", "final report")

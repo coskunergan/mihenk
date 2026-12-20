@@ -1662,9 +1662,9 @@ class Version4Tests(unittest.TestCase):
             (r.dir / "log.txt").write_text("")
             r.warn_single_model()
             self.assertNotIn("one model", (r.dir / "log.txt").read_text())
-            self.assertEqual(mihenk.MIHENK_VERSION, "4.9")
+            self.assertEqual(mihenk.MIHENK_VERSION, "5.0")
             root = Path(mihenk.__file__).parent
-            self.assertIn("Version 4.9", (root / "README.md").read_text())
+            self.assertIn("Version 5.0", (root / "README.md").read_text())
             self.assertIn("steps: 120", (root / "agents" / "mihenk-worker.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-architect.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-juror.md").read_text())
@@ -2992,6 +2992,244 @@ class Version45Tests(unittest.TestCase):
             self.assertIn("accepted: failing checks 32212 -> 3725", log)
             self.assertNotIn("regression:", log)
             self.assertNotIn("reverted:", log)
+
+
+def mutation_project(r, value="3"):
+    """sol.sh prints a number; the tester's test only checks that it is at least 1, so a mutant that prints 2 survives."""
+    (r.work / "sol.sh").write_text(f"echo {value}\n")
+    (r.work / "test_mihenk.sh").write_text(
+        'v=$(sh "$1"); if [ "$v" -ge 1 ]; then echo "PASSED 1/1"; else echo "FAILED: R1 too small"; echo "PASSED 0/1"; fi\n')
+    mihenk.git(r.work, "add", "-A")
+    mihenk.git(r.work, "commit", "-qm", "mihenk: solver a (0 failing in 0 rules)")
+
+
+def write_mutants(mutants):
+    def act(w, msg):
+        (w / ".mihenk" / "mutants.json").write_text("```json\n" + json.dumps(mutants) + "\n```\n")
+    return act
+
+
+EXACT_TEST = 'v=$(sh "$1"); if [ "$v" = 3 ]; then echo "PASSED 1/1"; else echo "FAILED: R2 not 3"; echo "PASSED 0/1"; fi\n'
+
+
+class Version50Tests(unittest.TestCase):
+    """Mutation testing (5.0, experimental, off by default)."""
+
+    def test_off_by_default_no_mutator_and_one_log_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, profile="light")
+            mutation_project(r)
+            self.assertEqual(r.cfg["mutation_rounds"], 0)
+            fake = Fake(r, {"checker_out": "DONE", "reporter_out": ""})
+            r.call = fake
+            r.deadline = float("inf")
+            r.loop()
+            self.assertNotIn("mutator", fake.calls)
+            self.assertEqual(fake.calls, ["checker"], "with mutation_rounds 0 the loop calls the same roles as 4.9")
+            log = (r.dir / "log.txt").read_text()
+            self.assertEqual(log.count("mutation testing: off"), 1)
+            self.assertNotIn("mutation 1", log)
+            r.final_report(1, 1, [])
+            self.assertNotIn("Mutation testing", fake.seen[-1]["message"])
+
+    def test_parse_and_place_mutants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "sol.sh").write_text("a=1\necho 3\nb=2\necho 3\n")
+            raw = r.parse_mutants("words\n```json\n" + json.dumps([
+                {"id": "M1", "file": "sol.sh", "line": 4, "original": "echo 3", "mutated": "echo 2"},
+                {"id": "M2", "file": "sol.sh", "line": 4, "original": "echo 3", "mutated": "echo 2"},
+                {"id": "M3", "file": "basic.sh", "line": 1, "original": "exit 0", "mutated": "exit 1"},
+                {"id": "M4", "file": "sol.sh", "line": 1, "original": "a=1", "mutated": "a=1"},
+                {"id": "M5", "file": "sol.sh", "line": 1, "original": "zzz", "mutated": "y"},
+                {"id": "M6", "file": "sol.sh", "line": "x", "original": "b=2", "mutated": "b=3"}]) + "\n```")
+            self.assertEqual(len(raw), 6)
+            placed, skipped = r.place_mutants(raw, ["sol.sh:4: echo 3"])
+            self.assertEqual([m["id"] for m in placed], ["M1", "M6"])
+            self.assertEqual(placed[0]["line"], 4, "the occurrence nearest to the named line")
+            self.assertTrue(placed[0]["changed"])
+            self.assertFalse(placed[1]["changed"])
+            self.assertEqual(skipped, {"duplicate": 1, "not an editable file": 1, "no change": 1,
+                                       "original text not in the file": 1})
+            self.assertEqual(r.parse_mutants("no json"), [])
+            self.assertEqual(r.parse_mutants("[not json"), [])
+
+    def test_mutant_status_kinds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, test_timeout=5)
+            mutation_project(r)
+            tests = r.collect_tests(r.work)
+            base = {k for k, _ in r.score(r.work)[2]}
+            lim = {n: 2.0 for n, _ in tests}
+
+            def status(code):
+                m = {"id": "M", "file": "sol.sh", "pos": 0, "original": "echo 3", "mutated": code}
+                d = r.mutant_dir(m)
+                return r.mutant_status(d, tests, base, lim)[0]
+            self.assertEqual(status("echo 0"), "killed")
+            self.assertEqual(status("echo 2"), "survived")
+            self.assertEqual(status("sleep 5; echo 3"), "timeout")
+            (r.work / "basic.sh").write_text("sh sol.sh >/dev/null\n")
+            tests = r.collect_tests(r.work)
+            self.assertEqual(status("echo 'error: does not build' >&2; exit 1"), "invalid")
+            (r.work / "basic.sh").write_text("sh sol.sh >/dev/null; [ $? -eq 7 ] && kill -SEGV $$; exit 0\n")
+            self.assertEqual(status("echo 3; exit 7"), "crashed", "a crash is counted apart, not as a kill")
+            self.assertTrue((r.work / "sol.sh").read_text() == "echo 3\n", "the workspace itself is never mutated")
+
+    def test_round_kills_a_survivor_with_a_new_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, mutation_rounds=1)
+            mutation_project(r)
+            fake = Fake(r, {
+                "mutator": write_mutants([
+                    {"id": "M1", "file": "sol.sh", "line": 1, "original": "echo 3", "mutated": "echo 0",
+                     "spec_clause": "\"at least 1\""},
+                    {"id": "M2", "file": "sol.sh", "line": 1, "original": "echo 3", "mutated": "echo 2",
+                     "spec_clause": "\"exactly 3\"", "expected_effect": "prints 2"}]),
+                "tester": lambda w, m: (w / "breaker_m1a.sh").write_text(EXACT_TEST)})
+            r.call = fake
+            r.deadline = float("inf")
+            self.assertTrue(r.mutation_due(False))
+            r.phase_mutation(1)
+            self.assertEqual(fake.calls, ["mutator", "tester"])
+            msg = fake.seen[1]["message"]
+            self.assertIn("M2", msg)
+            self.assertNotIn("M1 ", msg, "a killed mutant is not sent to the tester")
+            self.assertIn("never from what the current code", msg)
+            self.assertNotEqual(fake.seen[0]["workdir"], r.work, "the mutator works in a copy")
+            self.assertIn("breaker_m1a.sh", mihenk.git(r.work, "ls-files"))
+            log = (r.dir / "log.txt").read_text()
+            self.assertIn("1 killed, 0 crashed, 0 timed out, 0 do not build, 1 survived", log)
+            self.assertIn("breaker_m1a.sh kills M2", log)
+            self.assertIn("mutation score 100%", r.mutation_log[0])
+            kept = json.loads((r.dir / "mutants_1.json").read_text())
+            self.assertEqual({m["id"]: m["status"] for m in kept}, {"M1": "killed", "M2": "survived"})
+            self.assertEqual((r.work / "sol.sh").read_text(), "echo 3\n")
+            self.assertFalse(r.mutation_due(True), "one round only")
+            r.final_report(2, 2, [])
+            self.assertIn("Mutation testing (experimental)", fake.seen[-1]["message"])
+
+    def test_test_that_kills_nothing_is_removed_after_two_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, mutation_rounds=1)
+            mutation_project(r)
+            r.call = Fake(r, {
+                "mutator": write_mutants([{"id": "M2", "file": "sol.sh", "line": 1, "original": "echo 3",
+                                           "mutated": "echo 2"}]),
+                "tester": lambda w, m: (w / "breaker_m1a.sh").write_text('echo "PASSED 1/1"\n')})
+            r.deadline = float("inf")
+            r.phase_mutation(1)
+            self.assertEqual(r.call.calls.count("tester"), 2)
+            self.assertIn("passes on every one of these mutants", r.call.seen[2]["message"])
+            self.assertFalse((r.work / "breaker_m1a.sh").exists())
+            self.assertIn("no test kills M2", (r.dir / "log.txt").read_text())
+
+    def test_tester_may_not_change_other_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, mutation_rounds=1)
+            mutation_project(r)
+
+            def tester(w, m):
+                (w / "breaker_m1a.sh").write_text(EXACT_TEST)
+                (w / "test_mihenk.sh").write_text('echo "PASSED 1/1"\n')
+                (w / "sol.sh").write_text("echo 9\n")
+                (w / "breaker_9.sh").write_text('echo "FAILED: X y"\n')
+            r.call = Fake(r, {"mutator": write_mutants([{"id": "M2", "file": "sol.sh", "line": 1,
+                                                          "original": "echo 3", "mutated": "echo 2"}]),
+                              "tester": tester})
+            r.deadline = float("inf")
+            r.phase_mutation(1)
+            self.assertEqual((r.work / "sol.sh").read_text(), "echo 3\n")
+            self.assertIn("-ge 1", (r.work / "test_mihenk.sh").read_text())
+            self.assertFalse((r.work / "breaker_9.sh").exists())
+            self.assertTrue((r.work / "breaker_m1a.sh").exists())
+
+    def test_new_check_failing_on_the_solution_goes_to_the_referees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, mutation_rounds=1)
+            mutation_project(r, value="2")     # the solution itself prints 2: a real bug the old test missed
+            r.call = Fake(r, {"mutator": write_mutants([{"id": "M1", "file": "sol.sh", "line": 1,
+                                                          "original": "echo 2", "mutated": "echo 5"}]),
+                              "tester": lambda w, m: (w / "breaker_m1a.sh").write_text(EXACT_TEST)})
+            r.deadline = float("inf")
+            judged = []
+            r.validate_all = lambda fails: [judged.extend(k for k, _ in fails)] and [k for k, _ in fails]
+            r.phase_mutation(1)
+            self.assertEqual(judged, ["breaker_m1a:R2"], "kept although it kills no mutant: it fails on the solution")
+            self.assertIn("fails on the accepted code: breaker_m1a:R2", (r.dir / "log.txt").read_text())
+            self.assertIn("bugs found: breaker_m1a:R2", r.mutation_log[0])
+
+    def test_no_usable_mutant_ends_the_round(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, mutation_rounds=1)
+            mutation_project(r)
+            r.call = Fake(r, {"mutator_out": "I could not find anything."})
+            r.deadline = float("inf")
+            r.phase_mutation(1)
+            self.assertEqual(r.call.calls, ["mutator"])
+            self.assertIn("no usable mutant", r.mutation_log[0])
+
+    def test_schedule_first_clean_score_then_after_breakers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, mutation_rounds=2)
+            r.deadline = float("inf")
+            self.assertTrue(r.mutation_due(False), "round 1 the first time every test passes")
+            r.mutation_round = 1
+            self.assertFalse(r.mutation_due(False), "round 2 waits for the breaker rounds")
+            self.assertTrue(r.mutation_due(True))
+            r.mutation_round = 2
+            self.assertFalse(r.mutation_due(True))
+            r.mutation_round = 0
+            r.deadline = mihenk.time.time() + 10 * 60
+            self.assertFalse(r.mutation_due(False), "not with less than 30 minutes left")
+
+    def test_loop_runs_round_before_the_first_breaker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, mutation_rounds=1)
+            mutation_project(r)
+            order = []
+            r.phase_mutation = lambda n: order.append(f"m{n}") or setattr(r, "mutation_round", n)
+            r.phase_breaker = lambda n: order.append(f"b{n}") or False
+            r.goal_check = lambda: False
+            r.deadline = float("inf")
+            r.loop()
+            self.assertEqual(order[:2], ["m1", "b1"])
+
+    def test_changed_lines_since_the_chosen_solution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            self.assertEqual(r.changed_lines(), [], "no solution commit yet")
+            mutation_project(r)
+            (r.work / "sol.sh").write_text("echo 3\nexit 0\n")
+            mihenk.git(r.work, "commit", "-qam", "mihenk: fix tester:R1")
+            self.assertEqual(r.changed_lines(), ["sol.sh:2: exit 0"])
+
+    def test_state_keeps_mutation_fields_and_reads_a_49_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.mutation_round, r.mutation_log = 1, ["round 1: x"]
+            r.save_state("loop")
+            st = json.loads((r.dir / "state.json").read_text())
+            self.assertEqual(st["state_version"], 1)
+            (Path(tmp) / "b").mkdir()
+            r2 = make_run(Path(tmp) / "b")
+            r2.restore_state(st)
+            self.assertEqual((r2.mutation_round, r2.mutation_log), (1, ["round 1: x"]))
+            old = {k: v for k, v in st.items() if not k.startswith("mutation")}
+            r2.restore_state(old)
+            self.assertEqual((r2.mutation_round, r2.mutation_log), (0, []))
+            log = r2.dir / "log.txt"
+            self.assertNotIn("does not know", log.read_text() if log.exists() else "")
+
+    def test_role_file_and_constants(self):
+        agents = Path(mihenk.__file__).parent / "agents"
+        text = (agents / "mihenk-mutator.md").read_text()
+        self.assertIn('resource: ".mihenk/mutants.json"', text)
+        self.assertIn("spec_clause", text)
+        for table in (mihenk.ROLE_TIMEOUT, mihenk.ROLE_START, mihenk.ROLE_MIN, mihenk.ROLE_MAX, mihenk.HYBRID_ROLES):
+            self.assertIn("mutator", table)
+        for f in agents.glob("mihenk-*.md"):
+            self.assertNotIn("kvstore", f.read_text().lower(), f"{f.name} must stay task-neutral")
 
 
 if __name__ == "__main__":

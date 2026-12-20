@@ -1,10 +1,8 @@
 # Mihenk
 
-*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 4.9 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
+*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 5.0 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
 
-A harness that tests the code a **local** LLM says is "done". A Python script runs the loop; each role runs as an [OpenCode](https://opencode.ai) agent against an OpenAI-compatible model server (local GPU or Google Colab). The first target is embedded C: power-fail-safe storage on NOR flash.
-
-Plan: [docs/PLAN.tr.md](docs/PLAN.tr.md) (Turkish) · Flow analysis: [docs/AKIS-ANALIZI.tr.md](docs/AKIS-ANALIZI.tr.md) (Turkish).
+A harness that tests the code a **local** LLM says is "done". A Python script runs the loop; each role runs as an [OpenCode](https://opencode.ai) agent against an OpenAI-compatible model server (local GPU or Google Colab). The first target is embedded C: power-fail-safe storage on NOR flash. The role files are language-neutral; other languages (C++, Rust) are set up through `mihenk.json`.
 
 ## How it works
 
@@ -14,15 +12,16 @@ Three layers:
 |---|---|---|
 | Control | `mihenk.py` (Python, standard library) | Picks the profile through the planner, calls the roles in order or in parallel, runs the tests, commits or reverts, applies the thinking budgets. All decisions are made here. |
 | Agent runtime | OpenCode, `opencode run --agent mihenk-<role>` | Runs one role in a fresh session with its tools (read, edit, shell) and permissions. OpenCode's own subagents and manager agents are not used. |
-| Model | OpenAI-compatible server running `Qwen4-35B-A3B` (local GPU or Google Colab NVIDIA A100-SXM4-40GB) | Thinks and writes. Supports up to `3 × 256K` parallel context slots on a single 40 GB A100. |
+| Model | OpenAI-compatible server on a local GPU or Google Colab (tested with `Qwen4-35B-A3B` and `Inkling 2 Mini` on Basalt) | Thinks and writes. |
 
 The loop is run by the script, not by an LLM manager. It commits a change only if more tests pass, and reverts it if fewer pass. The roles do work; they do not make decisions.
 
 What makes a decision trustworthy here:
 - **Only test results decide.** A change is committed only if failing checks go down and no rule that passed before now fails. Roles never decide by saying so.
-- **The test is checked before it decides anything:** it must pass on the tester's own model, then the independent implementations (the modeler's model and the solutions) vote on it. A check most of them fail is turned into one short concrete scenario by the distinguisher, and the arbiter decides which output the specification requires. A wrong check goes back to the tester; an undecided one is excluded. (Measured: referees reading a whole test were right on 4 of 7 checks in 51 minutes; the arbiter on one concrete scenario was right in 4 minutes.)
+- **The test is checked before it decides anything:** it must pass on the tester's own model, then the independent implementations (the modeler's model and the solutions) vote on it. A check most of them fail is turned into one short concrete scenario by the distinguisher, and the arbiter decides which output the specification requires. A wrong check goes back to the tester; an undecided one is excluded.
 - **Roles that judge the specification never see the solution:** referees and the arbiter work in copies without it. Workers and breakers cannot change tests, harness or interface files; such changes are undone.
 - **A bug without a test** (from the distinguisher or the goal checker) is closed only when its finder no longer sees it.
+- **A defective check can be challenged:** a worker or the architect can report `TEST DEFECT: file:line — why` with the values it observed. Two referees then judge the check again, once. If both agree, the tester repairs it; a repair that loses checks or disables fault helpers is undone and the check leaves the gate.
 - **Limits:** at most 40 worker calls, per-role timeouts, `--minutes` for the whole run (0 means no limit).
 
 **Profiles.** A planner reads the task and picks a profile automatically (`--profile` overrides it). Every profile except `single` requires **two models** (auto-discovered from the model server or OpenCode config if `second_model` is not set in `mihenk.json`):
@@ -50,6 +49,7 @@ What makes a decision trustworthy here:
 | Arbiter | `agents/mihenk-arbiter.md` | Decides which of two outputs the specification requires, in a blind copy without the solution. |
 | Worker | `agents/mihenk-worker.md` | Fixes one bug until a given command passes, then stops. |
 | Breaker | `agents/mihenk-breaker.md` | Read-only on the source. Writes tests that prove a violation, reports early. A defect it reports in the shared harness goes to the tester. |
+| Mutator | `agents/mihenk-mutator.md` | Experimental, off by default: writes small faults of the solution, so the driver can find what the tests miss (see [Mutation testing](#mutation-testing-experimental)). |
 | Architect | `agents/mihenk-architect.md` | Called only when a bug resists two fixes. Decides how the design must change. Works in a copy of the workspace; only its `design-change.md` comes back. Its time limit follows its thinking budget and is extended while it is still working without having written its file; if it is stopped anyway, the end of its output is passed on as a draft. |
 | Goal checker | `agents/mihenk-checker.md` | After the tests pass, checks that the change does what the task asked. |
 | Reporter | `agents/mihenk-reporter.md` | Writes the final report from the run's facts, in the task's language. |
@@ -67,7 +67,7 @@ Needs OpenCode 2.x, Python 3 (standard library only) and git; `--sandbox` also n
 ```bash
 python3 mihenk.py run benchmark/kvstore --minutes 120 --sandbox            # the planner picks a profile
 python3 mihenk.py run myproject --profile review --question "How does X work?"
-python3 mihenk.py resume ~/mihenk-runs/20261214-171422                      # continue a stopped run
+python3 mihenk.py resume ~/mihenk-runs/<run>                               # continue a stopped run
 ```
 
 A run writes a checkpoint, `state.json`, once its solutions are chosen, before every round of the fix loop and after the goal check. `Ctrl+C` or `kill` stops the running roles and prints the `resume` command. `resume` continues from the last checkpoint: the workspace goes back to the checkpoint's commit, scratch files are removed, the role files are installed from the current driver (so a fix to the driver or a role file applies to the rest of the run), and the role that was running when the run stopped starts again. The original time limit counts from the run's start; `--minutes` gives a new limit counted from now. A resume, and whether the driver changed since the checkpoint, is written to the log and to the final report.
@@ -113,6 +113,11 @@ Optional settings:
 | `breaker_max_minutes` | none | Time limit for all breaker rounds together. Breaker rounds also stop after two bugs in a row that the breakers found and the workers could not fix. |
 | `budget_timeout_roles` | `["architect"]` | Roles whose time limit is at least 1.5 x their thinking budget at the measured speed. |
 | `architect_max_minutes` | twice its limit | Upper limit of the architect's extensions (10 minutes each, while it is active and has not written `design-change.md`). |
+| `test_timeout` | 120 | Seconds one test may run before it counts as crashed (all its checks failing). Raise it for tasks whose tests are long by nature, such as performance tests; otherwise a slow but correct solution loses to a fast but weaker one. |
+| `mutation_rounds` | 0 | Experimental: mutation rounds per run; 0 turns mutation testing off. See [Mutation testing](#mutation-testing-experimental). |
+| `mutation_count` | 25 | Mutants the mutator writes per round. |
+| `mutation_batch` | 5 | Surviving mutants per tester job. |
+| `mutation_max_survivors` | 15 | Surviving mutants sent to the tester per round. |
 
 Each run writes to `~/mihenk-runs/<time>/`: `log.txt`, `events.jsonl`, every role's output in `reports/`, the final code in `work/` (a git repository with one commit per accepted fix) and the two solutions in `sol_a/` and `sol_b/`. With `--score-cmd` an external scorer, for example a hidden test, runs outside the sandbox after every accepted change.
 
@@ -152,94 +157,25 @@ Start it on a Colab L4:
 
 Details and measured speeds: [colab/README.md](colab/README.md) (Turkish).
 
-Status: on the first full two-model run (`kvstore`, Qwen4 + Inkling 2 Mini on Colab L4, `--sandbox`), the kept solution climbed from `24/38` to `34/38` (`+10` hidden checks, 36 two-model verdicts, 31 model swaps, 23.8 h). For comparison, an earlier single-model `heavy` run on `4.3` also reached `34/38` in `7.4 h` (starting from `34/38`), and `single` runs ranged from unbuildable and `19/38` to `35/38`; whether the two-model setup beats single-model runs on average across tasks is not yet established. Version 4.7 makes two models the default for every profile except `single` and renames the top profile back to `heavy`.
+## Mutation testing (experimental)
 
-In every profile, a worker or the architect can report `TEST DEFECT: file:line — why` with the values it observed. Two referees then judge the check again, once, even if it was judged right before. If both agree, the tester repairs the test; a repair that loses checks or disables fault helpers is undone and the check leaves the gate.
+All tests passing does not mean the tests are strong: in a `heavy` run on the benchmark every internal check passed while 14 of 38 hidden checks still failed. Mutation testing measures the tests instead of the code. It is new in 5.0, off by default (`"mutation_rounds": 0`), and with 0 a run calls exactly the same roles as 4.9.
 
-## Running on Google Colab (NVIDIA A100-SXM4-40GB)
+With `"mutation_rounds": 1` or `2`:
 
-> **Single-model note:** The A100 setup below serves only one model (`Qwen4-35B-A3B`), so in Mihenk 4.7 it can only run `--profile single` (baseline). For `heavy`, `medium`, `light`, or `review`, serve a second model (see [Two models](#two-models-default-for-all-profiles-except-single) above).
+1. **When.** Round 1 runs the first time every test passes, before the first breaker round. Round 2 runs after the breaker rounds, before the goal check.
+2. **Mutants.** The mutator, working in a copy, writes small realistic faults of the solution (`mutation_count`, default 25): an off-by-one, a weakened check, a skipped recovery step. Each one names the sentence of the specification it breaks. At least half come from the lines that accepted fixes changed (`git diff` since the chosen solution), where the tests are most likely to be blind.
+3. **Run.** The driver applies each mutant in its own copy and runs every test. A mutant is *killed* when a check that passes on the accepted code fails. Mutants that crash a test, time out or do not build are counted apart and go no further. Every test gets five times its normal time, at least 10 s.
+4. **Survivors.** The tester gets the surviving mutants, a few at a time, and writes a new test file (`breaker_m<round><letter>`) whose expected values come from the specification, not from the current code. It never sees the solution source. A file stays only if it kills one of its mutants or fails on the accepted code; otherwise the tester gets one more attempt.
+5. **Judging.** A new check that fails on the accepted code goes to the two referees, like a breaker's check. A right one becomes the next bug for the workers; a wrong one leaves the gate.
 
-Mihenk can run locally (keeping `--sandbox`, git history and cache on your machine) while the model runs on a **Google Colab NVIDIA A100-SXM4-40GB** (`sm_80`) exposed over a Cloudflare HTTPS tunnel.
+The log has one line per mutant and a summary per round; the final report gives the mutation score. A round is estimated at one to two hours on a Colab L4 (not yet measured).
 
-Because `Qwen4-35B-A3B` uses hybrid attention (only ~10 of 40 layers hold a growing KV cache), `Q4_K_M` with `q4_0` KV cache and built-in **MTP speculative decoding** (`--spec-type draft-mtp`) fits **`3 × 256K` parallel slots** inside 40 GB VRAM (`38.2 / 40.9 GB` used).
-
-### 1. Colab Cell 1 — Build `llama-server` (SM 8.0) and install `cloudflared`
-
-```bash
-!nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv
-!git clone --depth 1 https://github.com/ggml-org/llama.cpp /content/llama.cpp
-!cmake -S /content/llama.cpp -B /content/llama.cpp/build \
-  -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80 -DLLAMA_CURL=ON
-!cmake --build /content/llama.cpp/build --target llama-server -j$(nproc)
-!wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
-  -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared
-```
-
-### 2. Colab Cell 2 — Start `Qwen4-35B-A3B` (`3 × 256K`, `draft-mtp`) and open the tunnel
-
-Port `8081` is used because `8080` is occupied inside the Colab container.
-
-```bash
-%%bash
-/content/llama.cpp/build/bin/llama-server \
-  -hf bartowski/Qwen4-35B-A3B-GGUF:Q4_K_M \
-  --alias qwen4 \
-  -ngl 99 \
-  -c 786432 \
-  -np 3 \
-  -b 4096 -ub 2048 \
-  -fa on \
-  -ctk q4_0 -ctv q4_0 \
-  --spec-type draft-mtp --spec-draft-n-max 2 \
-  --jinja \
-  --host 127.0.0.1 --port 8081 \
-  > /content/llama.log 2>&1 &
-
-until curl -sf http://127.0.0.1:8081/health >/dev/null; do sleep 5; done
-nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv
-cloudflared tunnel --url http://127.0.0.1:8081
-```
-
-### 3. Local `~/.config/opencode/opencode.jsonc`
-
-Add a `colab` provider pointing to the `https://<tunnel>.trycloudflare.com/v1` address printed by Cell 2:
-
-```jsonc
-{
-  "providers": {
-    "colab": {
-      "name": "Colab A100",
-      "package": "@opencode/ai/providers/openai-compatible",
-      "settings": {
-        "baseURL": "https://<tunnel>.trycloudflare.com/v1",
-        "apiKey": "yok"
-      },
-      "models": {
-        "qwen4": {
-          "name": "Colab A100 · Qwen4 35B · 3x256K · Q4_K_M",
-          "limit": {
-            "context": 262144,
-            "output": 32768
-          }
-        }
-      }
-    }
-  }
-}
-```
-
-### Measured Colab speeds (`Qwen4-35B-A3B`)
-
-| Colab GPU | Quant & Config | VRAM Used | Prefill | Prose Decode | C Code Decode |
-|---|---|---:|---:|---:|---:|
-| **NVIDIA A100-SXM4-40GB** | `Q4_K_M`, `3 × 256K`, `q4_0` KV, `draft-mtp` | 38.2 / 40.9 GB | 2,155–2,373 t/s | **110.1 t/s** | **127.9 t/s** (66% MTP accept) |
-| NVIDIA A100-SXM4-40GB | `Q4_K_M`, `3 × 256K`, `q8_0` KV, no MTP | 36.9 / 40.9 GB | **3,396 t/s** | 90.4 t/s | 98.6 t/s |
-| NVIDIA L4 (24 GB fallback) | `IQ4_XS`, `1 × 128K`, `q8_0` KV, no MTP | 22.3 / 23.0 GB | 2,076 t/s | 46.8 t/s | — |
+What it does not do: mutants come from the existing code, so a feature the code lacks, or a sentence that every role reads the same wrong way, stays invisible. The specification-audit breaker rounds are still there for that. Whether mutation rounds raise hidden-test scores is not yet measured; compare several runs with `0` and `2` before turning it on by default.
 
 ## Tests of the driver
 
-`tests/test_driver.py` checks the driver's decisions with fake roles without a model or compiler: crash scoring, parallel slot isolation and gate abort, tester proof gate, solver ranking, regression rejection, scratch-file exclusion, excluded-rule scoring, blind copies for referees and arbiter, probe verification, proxy chunked/path forwarding, the architect's isolated copy and draft, budget-based time limits and extensions, workspace cleanup, killing a timed-out test's process group, checkpoint and resume, the reader phase, time budgets, the breaker cut-off, waiting for an unreachable model server, stopping on a signal, the specification-audit rounds 2- and 3-slot operation, holding requests during an outage, the address change, network retries, breaker sections and follow-ups, faults that never fire and harness repairs.
+`tests/test_driver.py` checks the driver's decisions with fake roles, without a model server or a compiler. Each failure mode found in a real run has its own test, so it does not come back.
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -249,22 +185,16 @@ python3 -m unittest discover -s tests -v
 
 `benchmark/kvstore/` contains a power-fail-safe key-value store on simulated NOR flash (4 × 2048-byte sectors, 2 KB RAM, transactions, wear levelling, power cuts at any write or erase). The task text (`TASK.md`) is in Turkish. The hidden test (38 checks) is intentionally not published, so that it stays useful.
 
-Completed runs on `Qwen4-35B-A3B` (4-bit, isolated sandbox):
+Results on the hidden test vary a lot from run to run, so a single run says little; compare several runs before drawing a conclusion.
 
-| Setup | Hidden checks passed | Time |
-|---|---|---|
-| Single agent, effort low | 31 / 38 | 11 min |
-| Single agent, effort default | 34 / 38 | 62 min |
-| Mihenk, profile `single` (plain coder, thinking budgets, 256K) | 27 / 38 | 17 min |
-| **Mihenk, profile `heavy`** (256K, level capped at 3, finished on its own) | **35 / 38** | **73 min** |
-
-Targeted end-to-end checks (known answers, `Qwen4-35B-A3B` 4-bit with thinking budgets):
-
-| Test | Profile | Result | Time |
+| Setup | Version | Hidden checks passed | Time |
 |---|---|---|---|
-| fix a planted bug in `kv_del` (hidden test 31/38 before) | `medium` (chosen by planner) | hidden test 38/38 | 10 min |
-| explain how `kv_commit` survives a power cut | `review` | correct, cited Turkish answer; merger corrected both reviewers | 20 min |
-| tell the reference solution from a GC bug the tester missed | `distinguisher` + `arbiter` | found the difference, arbiter chose the reference | 8 min |
+| Single agent, `Qwen4-35B-A3B`, effort low | — | 31 / 38 | 11 min |
+| Single agent, `Qwen4-35B-A3B`, effort default | — | 34 / 38 | 62 min |
+| Mihenk `single` (plain coder, thinking budgets) | early | 27 / 38 | 17 min |
+| Mihenk `heavy`, one model | early | 35 / 38 | 73 min |
+| Mihenk `heavy`, two models (Qwen4 + Inkling 2 Mini, Colab L4) | 4.7 | 34 / 38 | 23.8 h |
+| Mihenk `heavy`, two models (Qwen4 + Inkling 2 Mini, Colab L4) | 4.9 | 24 / 38 | 17.5 h |
 
 ## Credits
 
