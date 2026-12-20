@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Kullanim:
+# Usage:
 #   bash colab/connect.sh https://XXXX.trycloudflare.com
 #
-# Colab'daki qwen4_inkling_basalt_l4.ipynb ciktisindaki trycloudflare.com adresini
-# ~/.config/opencode/opencode.jsonc dosyasindaki "colab" saglayicisina yazar ve
-# /health uzerinden baglantiyi dogrular. Sunucunun /v1/models listesindeki butun modeller (ornegin
-# qwen4 ve inkling) saglayiciya eklenir; daha once yazilmis model ayarlarina dokunulmaz.
+# Writes the trycloudflare.com address printed by qwen4_inkling_basalt_l4.ipynb on Colab into the
+# "colab" provider of ~/.config/opencode/opencode.jsonc and checks the connection through /health.
+# Every model in the server's /v1/models list (for example qwen4 and inkling) is added to the
+# provider; model settings written earlier are left as they are.
 
 set -euo pipefail
 
@@ -44,7 +44,7 @@ providers = data.setdefault("providers", {})
 colab = providers.setdefault("colab", {
     "name": "Colab L4 (Basalt)",
     "package": "@opencode/ai/providers/openai-compatible",
-    "settings": {"baseURL": base_url, "apiKey": "yok"},
+    "settings": {"baseURL": base_url, "apiKey": "none"},
     "models": {
         "qwen4": {
             "name": "Colab L4 · Basalt-RTX40 · Qwen4 35B · 3x256K · NVFP4",
@@ -53,7 +53,7 @@ colab = providers.setdefault("colab", {
     },
 })
 colab.setdefault("settings", {})["baseURL"] = base_url
-colab["settings"].setdefault("apiKey", "yok")
+colab["settings"].setdefault("apiKey", "none")
 for row in json.loads(sys.argv[3]).get("data") or []:
     name = row.get("id")
     if name and name not in colab.setdefault("models", {}):
@@ -71,4 +71,4 @@ echo '  ("parallel" must match SLOTS in the Colab cell: 3 or 2)'
 if [ "$COUNT" -gt 1 ]; then
   echo '  Two models: both models are picked up automatically (or set "second_model": "colab/inkling" in mihenk.json)'
 fi
-echo "A mihenk 4.2 run that is waiting for the server picks this address up by itself."
+echo "A mihenk run that is waiting for the server picks this address up by itself."

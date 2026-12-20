@@ -1507,11 +1507,11 @@ class Version4Tests(unittest.TestCase):
     def test_external_score_logs_time_and_repeats(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp, score_repeat=2)
-            r.score_cmd = "echo 'hidden 30/38'"
+            r.score_cmd = "echo 'checks 30/40'"
             r.external_score(r.work, "after fix")
             line = [x for x in (r.dir / "log.txt").read_text().splitlines() if "external score" in x][-1]
-            self.assertEqual(line.count("hidden 30/38 ("), 2, line)
-            self.assertIn(" s) | hidden", line)
+            self.assertEqual(line.count("checks 30/40 ("), 2, line)
+            self.assertIn(" s) | checks", line)
 
     # 2.3 time budget
     def test_perf_budget_turns_a_slow_test_into_a_failure(self):
@@ -1662,9 +1662,9 @@ class Version4Tests(unittest.TestCase):
             (r.dir / "log.txt").write_text("")
             r.warn_single_model()
             self.assertNotIn("one model", (r.dir / "log.txt").read_text())
-            self.assertEqual(mihenk.MIHENK_VERSION, "5.0.1")
+            self.assertEqual(mihenk.MIHENK_VERSION, "5.0.2")
             root = Path(mihenk.__file__).parent
-            self.assertIn("Version 5.0.1", (root / "README.md").read_text())
+            self.assertIn("Version 5.0.2", (root / "README.md").read_text())
             self.assertIn("steps: 120", (root / "agents" / "mihenk-worker.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-architect.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-juror.md").read_text())
@@ -1726,7 +1726,7 @@ class Version41Tests(unittest.TestCase):
     def test_scorer_without_sandbox_is_warned_about(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp)
-            r.score_cmd, r.sandbox = "bash hidden.sh {dir}", False
+            r.score_cmd, r.sandbox = "bash scorer.sh {dir}", False
             r.warn_unsandboxed_scorer()
             self.assertIn("without --sandbox", (r.dir / "log.txt").read_text())
             (r.dir / "log.txt").write_text("")

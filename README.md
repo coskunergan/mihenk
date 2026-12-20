@@ -1,6 +1,6 @@
 # Mihenk
 
-*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 5.0.1 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
+*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 5.0.2 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
 
 A harness that tests the code a **local** LLM says is "done". A Python script runs the loop; each role runs as an [OpenCode](https://opencode.ai) agent against an OpenAI-compatible model server (local GPU or Google Colab). The first target is embedded C: power-fail-safe storage on NOR flash. The role files are language-neutral; other languages (C++, Rust) are set up through `mihenk.json`.
 
@@ -183,7 +183,7 @@ python3 -m unittest discover -s tests -v
 
 ## Benchmark
 
-`benchmark/kvstore/` contains a power-fail-safe key-value store on simulated NOR flash (4 × 2048-byte sectors, 2 KB RAM, transactions, wear levelling, power cuts at any write or erase). The task text (`TASK.md`) is in Turkish. The hidden test (38 checks) is intentionally not published, so that it stays useful.
+`benchmark/kvstore/` contains a power-fail-safe key-value store on simulated NOR flash (4 × 2048-byte sectors, 2 KB RAM, transactions, wear levelling, power cuts at any write or erase). The task text (`TASK.md`) is in Turkish; it is kept unchanged so that results stay comparable. The hidden test (38 checks) is intentionally not published, so that it stays useful.
 
 Results on the hidden test vary a lot from run to run, so a single run says little; compare several runs before drawing a conclusion.
 

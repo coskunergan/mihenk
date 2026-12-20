@@ -4,4 +4,3 @@ test_basic
 test_gvs
 __pycache__/
 *.pyc
-benchmark/kvstore/colab_baglan.sh

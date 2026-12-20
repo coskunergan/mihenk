@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-MIHENK_VERSION = "5.0.1"
+MIHENK_VERSION = "5.0.2"
 STATE_VERSION = 1        # layout of <run>/state.json, the checkpoint `mihenk.py resume` reads
 ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 55, "breaker": 35, "architect": 30, "referee": 20,
                 "assessor": 4, "planner": 4, "reviewer": 25, "merger": 25, "distinguisher": 30, "arbiter": 15,
@@ -55,8 +55,8 @@ EXTEND_STEP_MIN = 10.0     # extension given to a role that is still active and 
 EXTEND_IDLE_MIN = 5.0      # "active" means output, a model request or a file change within this many minutes
 DRAFT_MARK = "# DRAFT"     # first line of a design-change.md the driver saved from an architect that was stopped
 # Every role runs on one model, so the tests, the models and the solutions can share one misreading of the
-# specification; such a misreading passes every own test and fails only an outside one (run 20261214: 243660 of
-# 243660 own checks passed, 12 of 38 hidden checks failed). Even breaker rounds therefore start from the text.
+# specification; such a misreading passes every own test (run 20261214: 243660 of 243660 own checks passed while
+# the solution still broke rules of the specification). Even breaker rounds therefore start from the text.
 BREAKER_AUDIT = ("This round is a specification audit. Go through the rules of `.mihenk/task.md` in order. For each "
                  "rule, find the test check that pins its exact observable result (return value, state after the "
                  "call, order, limit, behaviour during a multi-step operation and after a power loss), and ask "
@@ -180,7 +180,7 @@ def run_cmd(cmd, cwd=None, timeout=None):
     """Run a shell command in its own process group and return a CompletedProcess. On a timeout the whole group is
     killed before subprocess.TimeoutExpired is raised: subprocess.run with a shell and a timeout kills only the shell,
     and the test binary it started kept running. In run 20261214 three such ./test_mihenk processes ran for four
-    hours and their load turned a hidden-test check into a timeout. Leftovers of a normal exit are killed too."""
+    hours and their load made other tests time out. Leftovers of a normal exit are killed too."""
     p = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          errors="replace", start_new_session=True)
     try:
@@ -1277,7 +1277,7 @@ class Run:
     def warn_unsandboxed_scorer(self):
         if self.score_cmd and not self.sandbox:
             self.log("WARNING: --score-cmd without --sandbox: the roles can read every file of this user, the "
-                     "external scorer's hidden test included. Use --sandbox when the scorer must stay unseen.")
+                     "external scorer's files included. Use --sandbox when the scorer must stay unseen.")
 
     def upstream_ok(self):
         """True if the model server answers. A server without /health still counts as up when it answers at all."""
@@ -1424,7 +1424,7 @@ class Run:
                   if (Path.home() / ".opencode").exists() else []),
                 *(["--ro-bind", str(cargo), "/home/mihenk/.cargo"] if cargo.exists() else []),
                 *(["--ro-bind", str(rustup), "/home/mihenk/.rustup"] if rustup.exists() else []),
-                "--bind", str(workdir), "/home/mihenk/proje", "--chdir", "/home/mihenk/proje",
+                "--bind", str(workdir), "/home/mihenk/project", "--chdir", "/home/mihenk/project",
                 "--clearenv", "--setenv", "HOME", "/home/mihenk",
                 "--setenv", "PATH", "/home/mihenk/.cargo/bin:/home/mihenk/.opencode/bin:/usr/local/bin:/usr/bin:/bin",
                 "--setenv", "LANG", "C.UTF-8", "--setenv", "TERM", "dumb"]
@@ -1463,8 +1463,8 @@ class Run:
             budget = self.perf_budget(name)
             if budget is not None and code != 124 and elapsed > budget and name not in self.disputed \
                     and f"perf:{name}" not in self.disputed:
-                # a time limit is a requirement too: a hidden test with a time limit failed 8 checks by timeout
-                # while every check of the harness passed (run 20261214)
+                # a time limit is a requirement too: in run 20261214 eight checks failed only by timeout while
+                # every check of the harness passed
                 total += 1
                 failures.append((f"perf:{name}", f"$ {cmd}\nThe test took {elapsed:.1f} s; its time budget is "
                                                  f"{budget:g} s. Find the operations whose cost grows with the "
@@ -1527,7 +1527,7 @@ class Run:
         return None
 
     def external_score(self, path, label):
-        """The external scorer (for example a hidden test). Its time is logged: a scorer with its own time limit
+        """The external scorer (--score-cmd). Its time is logged: a scorer with its own time limit
         is sensitive to machine load. "score_repeat" in mihenk.json runs it more than once."""
         if not self.score_cmd:
             return
@@ -1604,7 +1604,7 @@ class Run:
     def phase_ambiguity(self):
         """Before anyone writes code or tests, a reader lists the sentences of the specification that can be read
         two ways. Every role runs on the same model, so a misreading is shared by the tester, the modeler and the
-        solvers, and the vote cannot find it (run 20261214: the hidden test failed on such sentences)."""
+        solvers, and the vote cannot find it (run 20261214: the solution failed on such sentences)."""
         out_file = ".mihenk/ambiguities.md"
         msg = ("List the sentences of the specification in `.mihenk/task.md` that can be read in two ways. "
                f"Write them to `{out_file}`.")
@@ -3351,8 +3351,8 @@ class Run:
 
     def breakers_exhausted(self):
         """True when more breaker rounds are not worth their time: the last two bugs the breakers found could not
-        be fixed (run 20261214: one breaker round and its two unfixable bugs took over two hours for no hidden-test
-        gain), or the breaker rounds used "breaker_max_minutes" from mihenk.json."""
+        be fixed (run 20261214: one breaker round and its two unfixable bugs took over two hours for no gain in the
+        external score), or the breaker rounds used "breaker_max_minutes" from mihenk.json."""
         if self.breaker_stuck_streak >= 2:
             self.log(f"stopping breaker rounds: the last {self.breaker_stuck_streak} breaker findings could not be fixed")
             return True
