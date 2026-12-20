@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-MIHENK_VERSION = "5.0"
+MIHENK_VERSION = "5.0.1"
 STATE_VERSION = 1        # layout of <run>/state.json, the checkpoint `mihenk.py resume` reads
 ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 55, "breaker": 35, "architect": 30, "referee": 20,
                 "assessor": 4, "planner": 4, "reviewer": 25, "merger": 25, "distinguisher": 30, "arbiter": 15,
@@ -3412,7 +3412,7 @@ class Run:
     def place_mutants(self, raw, changed):
         """Mutants that can be applied: an editable file, a real change, and an original text found in that file
         (the occurrence nearest to the line the mutator named). Returns (mutants, reasons for the rest)."""
-        out, skipped, seen = [], {}, set()
+        out, skipped, seen, ids = [], {}, set(), set()
         changed_at = {(c.split(":", 2)[0], int(c.split(":", 2)[1])) for c in changed}
         for i, m in enumerate(raw, 1):
             f, orig, mut = str(m.get("file", "")), str(m.get("original", "")), str(m.get("mutated", ""))
@@ -3440,7 +3440,13 @@ class Run:
             seen.add((f, at, mut))
             first = src.count("\n", 0, at) + 1
             span = range(first, first + orig.count("\n") + 1)
-            out.append({"id": str(m.get("id") or f"M{i}"), "file": f, "pos": at, "line": first,
+            # ids must be unique (statuses are keyed by id, each mutant gets its own directory): rename repeats
+            mid = base_id = str(m.get("id") or f"M{i}")
+            k = 2
+            while re.sub(r"[^\w.-]", "_", mid) in ids:
+                mid, k = f"{base_id}-{k}", k + 1
+            ids.add(re.sub(r"[^\w.-]", "_", mid))
+            out.append({"id": mid, "file": f, "pos": at, "line": first,
                         "original": orig, "mutated": mut, "spec_clause": str(m.get("spec_clause", ""))[:300],
                         "expected_effect": str(m.get("expected_effect", ""))[:300],
                         "changed": any((f, k) in changed_at for k in span)})
@@ -3627,7 +3633,9 @@ class Run:
                 for m in batch:
                     d = self.mutant_dir(m)
                     shutil.copy(self.work / file, d / file)
-                    if self.mutant_status(d, one, base | own, lim)[0] == "killed":
+                    st = self.mutant_status(d, one, base | own, lim)[0]
+                    # a crash or a hang counts as a kill (as in the mutation score) when the test passes on the accepted code
+                    if st == "killed" or (st in ("crashed", "timeout") and code == 0):
                         hit.append(m["id"])
                     shutil.rmtree(d, ignore_errors=True)
                 if not hit and not own:

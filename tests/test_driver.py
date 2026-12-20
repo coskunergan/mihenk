@@ -1662,9 +1662,9 @@ class Version4Tests(unittest.TestCase):
             (r.dir / "log.txt").write_text("")
             r.warn_single_model()
             self.assertNotIn("one model", (r.dir / "log.txt").read_text())
-            self.assertEqual(mihenk.MIHENK_VERSION, "5.0")
+            self.assertEqual(mihenk.MIHENK_VERSION, "5.0.1")
             root = Path(mihenk.__file__).parent
-            self.assertIn("Version 5.0", (root / "README.md").read_text())
+            self.assertIn("Version 5.0.1", (root / "README.md").read_text())
             self.assertIn("steps: 120", (root / "agents" / "mihenk-worker.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-architect.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-juror.md").read_text())
@@ -3123,6 +3123,35 @@ class Version50Tests(unittest.TestCase):
             self.assertIn("passes on every one of these mutants", r.call.seen[2]["message"])
             self.assertFalse((r.work / "breaker_m1a.sh").exists())
             self.assertIn("no test kills M2", (r.dir / "log.txt").read_text())
+
+    def test_a_new_test_that_crashes_on_a_mutant_kills_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, mutation_rounds=1)
+            mutation_project(r)
+            crash = 'v=$(sh "$1"); if [ "$v" = 3 ]; then echo "PASSED 1/1"; else kill -SEGV $$; fi\n'
+            r.call = Fake(r, {
+                "mutator": write_mutants([{"id": "M2", "file": "sol.sh", "line": 1, "original": "echo 3",
+                                           "mutated": "echo 2"}]),
+                "tester": lambda w, m: (w / "breaker_m1a.sh").write_text(crash)})
+            r.deadline = float("inf")
+            r.phase_mutation(1)
+            self.assertEqual(r.call.calls.count("tester"), 1, "a crash on the mutant is a kill, no second attempt")
+            self.assertIn("breaker_m1a.sh", mihenk.git(r.work, "ls-files"))
+            self.assertIn("breaker_m1a.sh kills M2", (r.dir / "log.txt").read_text())
+            self.assertIn("mutation score 100%", r.mutation_log[0])
+
+    def test_repeated_mutant_ids_are_renamed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            (r.work / "sol.sh").write_text("echo 3\n")
+            placed, _ = r.place_mutants([
+                {"id": "M1", "file": "sol.sh", "line": 1, "original": "echo 3", "mutated": "echo 2"},
+                {"id": "M1", "file": "sol.sh", "line": 1, "original": "echo 3", "mutated": "echo 0"},
+                {"id": "M/1", "file": "sol.sh", "line": 1, "original": "echo 3", "mutated": "echo 4"},
+                {"id": "M_1", "file": "sol.sh", "line": 1, "original": "echo 3", "mutated": "echo 5"}], [])
+            ids = [m["id"] for m in placed]
+            self.assertEqual(ids, ["M1", "M1-2", "M/1", "M_1-2"])
+            self.assertEqual(len({r.mutant_dir(m).name for m in placed}), 4, "each mutant gets its own directory")
 
     def test_tester_may_not_change_other_files(self):
         with tempfile.TemporaryDirectory() as tmp:

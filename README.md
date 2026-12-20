@@ -1,6 +1,6 @@
 # Mihenk
 
-*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 5.0 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
+*Mihenk* (Turkish: touchstone, the stone used to test whether gold is real). Version 5.0.1 (`MIHENK_VERSION` in `mihenk.py`, `python3 mihenk.py --version`).
 
 A harness that tests the code a **local** LLM says is "done". A Python script runs the loop; each role runs as an [OpenCode](https://opencode.ai) agent against an OpenAI-compatible model server (local GPU or Google Colab). The first target is embedded C: power-fail-safe storage on NOR flash. The role files are language-neutral; other languages (C++, Rust) are set up through `mihenk.json`.
 
@@ -166,7 +166,7 @@ With `"mutation_rounds": 1` or `2`:
 1. **When.** Round 1 runs the first time every test passes, before the first breaker round. Round 2 runs after the breaker rounds, before the goal check.
 2. **Mutants.** The mutator, working in a copy, writes small realistic faults of the solution (`mutation_count`, default 25): an off-by-one, a weakened check, a skipped recovery step. Each one names the sentence of the specification it breaks. At least half come from the lines that accepted fixes changed (`git diff` since the chosen solution), where the tests are most likely to be blind.
 3. **Run.** The driver applies each mutant in its own copy and runs every test. A mutant is *killed* when a check that passes on the accepted code fails. Mutants that crash a test, time out or do not build are counted apart and go no further. Every test gets five times its normal time, at least 10 s.
-4. **Survivors.** The tester gets the surviving mutants, a few at a time, and writes a new test file (`breaker_m<round><letter>`) whose expected values come from the specification, not from the current code. It never sees the solution source. A file stays only if it kills one of its mutants or fails on the accepted code; otherwise the tester gets one more attempt.
+4. **Survivors.** The tester gets the surviving mutants, a few at a time, and writes a new test file (`breaker_m<round><letter>`) whose expected values come from the specification, not from the current code. It cannot read the solution files; it sees only the lines each mutant changes (original and mutated text). A file stays only if it kills one of its mutants or fails on the accepted code; otherwise the tester gets one more attempt.
 5. **Judging.** A new check that fails on the accepted code goes to the two referees, like a breaker's check. A right one becomes the next bug for the workers; a wrong one leaves the gate.
 
 The log has one line per mutant and a summary per round; the final report gives the mutation score. A round is estimated at one to two hours on a Colab L4 (not yet measured).
