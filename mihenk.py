@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-MIHENK_VERSION = "5.0.3"
+MIHENK_VERSION = "5.0.4"
 STATE_VERSION = 1        # layout of <run>/state.json, the checkpoint `mihenk.py resume` reads
 ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 55, "breaker": 35, "architect": 30, "referee": 20,
                 "assessor": 4, "planner": 4, "reviewer": 25, "merger": 25, "distinguisher": 30, "arbiter": 15,
@@ -85,6 +85,10 @@ HARNESS_DEFECT = re.compile(r"^[^\w\n]*HARNESS DEFECT:[^\w\n]*(?!(?:none|no|n/a)
 # code under test directly without updating its own model, so two later checks asked for contradicting values. Eight
 # workers and two architects named that line; the check had been judged right before, so nobody was asked again.
 TEST_DEFECT = re.compile(r"^[^\w\n]*TEST DEFECT:[^\w\n]*(?!(?:none|no|nothing|n/a)\b)\w", re.M | re.I)
+# A compiler's or linker's message ("kv.c:3:5: error: ...", "error[E0308]: ...", "error C2065: ..."). Not "make: ***
+# [test] Error 1" or cargo's "error: test failed", which only say that a test failed: run 20261220-223457 counted 7
+# mutants that the basic test had killed as "do not build".
+BUILD_ERROR = re.compile(r"\berror(?:\[\w+\]| \w+)?:(?! test failed)")
 MIN_CHECKS_KEPT = 0.95     # a repaired test must still run this share of its checks on the tester's model
 BUILD_DIRS = ("target", "build", ".pio", "CMakeFiles", "node_modules", "__pycache__")
 SOLVER_FOCUS = {
@@ -3497,7 +3501,7 @@ class Run:
             if code < 0 or code >= 128:
                 crashed = True
             elif code != 0 and not fails and name not in base:
-                if not PASSED.search(out) and re.search(r"\berror\b", out, re.I):
+                if not PASSED.search(out) and BUILD_ERROR.search(out):
                     return "invalid", name
                 return "killed", name
         return ("crashed" if crashed else "timeout" if timed_out else "survived"), None

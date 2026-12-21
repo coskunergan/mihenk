@@ -1662,9 +1662,9 @@ class Version4Tests(unittest.TestCase):
             (r.dir / "log.txt").write_text("")
             r.warn_single_model()
             self.assertNotIn("one model", (r.dir / "log.txt").read_text())
-            self.assertEqual(mihenk.MIHENK_VERSION, "5.0.3")
+            self.assertEqual(mihenk.MIHENK_VERSION, "5.0.4")
             root = Path(mihenk.__file__).parent
-            self.assertIn("Version 5.0.3", (root / "README.md").read_text())
+            self.assertIn("Version 5.0.4", (root / "README.md").read_text())
             self.assertIn("steps: 120", (root / "agents" / "mihenk-worker.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-architect.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-juror.md").read_text())
@@ -3072,6 +3072,15 @@ class Version50Tests(unittest.TestCase):
             (r.work / "basic.sh").write_text("sh sol.sh >/dev/null\n")
             tests = r.collect_tests(r.work)
             self.assertEqual(status("echo 'error: does not build' >&2; exit 1"), "invalid")
+            for line in ("kv.c:3:5: error: expected expression", "x.c:1:10: fatal error: a.h: No such file",
+                         "collect2: error: ld returned 1 exit status", "error[E0308]: mismatched types",
+                         "a.c(3): error C2065: undeclared identifier"):
+                self.assertEqual(status(f"echo '{line}' >&2; echo 'make: *** [Makefile:2: test] Error 1' >&2; exit 2"),
+                                 "invalid", line)
+            # run 20261220-223457: make's own line after a failed test was taken for a build error
+            for line in ("make: *** [Makefile:2: test] Error 1", "error: test failed, to rerun pass --lib"):
+                self.assertEqual(status(f"echo 'basic test failed: line 16'; echo '{line}' >&2; exit 2"),
+                                 "killed", line)
             (r.work / "basic.sh").write_text("sh sol.sh >/dev/null; [ $? -eq 7 ] && kill -SEGV $$; exit 0\n")
             self.assertEqual(status("echo 3; exit 7"), "crashed", "a crash is counted apart, not as a kill")
             self.assertTrue((r.work / "sol.sh").read_text() == "echo 3\n", "the workspace itself is never mutated")
