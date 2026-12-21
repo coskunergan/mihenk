@@ -47,6 +47,9 @@ Results on the hidden test (38 checks) vary a lot from run to run, so a single r
 | Mihenk `heavy`, one model | early | 35 / 38 | 73 min |
 | Mihenk `heavy`, two models (Qwen4 + Inkling 2 Mini, Colab L4) | 4.7 | 34 / 38 | 23.8 h |
 | Mihenk `heavy`, two models (Qwen4 + Inkling 2 Mini, Colab L4) | 4.9 | 24 / 38 | 17.5 h |
+| Mihenk `heavy`, two models (Qwen4 + Inkling 2 Mini, Colab L4), mutation rounds on | 5.0.2 | 33 / 38 | 19.3 h |
+
+The 5.0.2 gain over 4.9 did not come from mutation testing: its first mutation round produced no mutants (fixed in 5.0.3), and the second found no bug in the solution.
 
 ## Quick start
 
