@@ -1662,9 +1662,9 @@ class Version4Tests(unittest.TestCase):
             (r.dir / "log.txt").write_text("")
             r.warn_single_model()
             self.assertNotIn("one model", (r.dir / "log.txt").read_text())
-            self.assertEqual(mihenk.MIHENK_VERSION, "5.0.2")
+            self.assertEqual(mihenk.MIHENK_VERSION, "5.0.3")
             root = Path(mihenk.__file__).parent
-            self.assertIn("Version 5.0.2", (root / "README.md").read_text())
+            self.assertIn("Version 5.0.3", (root / "README.md").read_text())
             self.assertIn("steps: 120", (root / "agents" / "mihenk-worker.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-architect.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-juror.md").read_text())
@@ -3259,6 +3259,19 @@ class Version50Tests(unittest.TestCase):
             self.assertIn("mutator", table)
         for f in agents.glob("mihenk-*.md"):
             self.assertNotIn("kvstore", f.read_text().lower(), f"{f.name} must stay task-neutral")
+
+    def test_mutator_writes_first_and_gets_more_time(self):
+        """Run 20261220-223457: the mutator ran the tests on its own mutants and was stopped before it wrote the list."""
+        text = (Path(mihenk.__file__).parent / "agents" / "mihenk-mutator.md").read_text()
+        self.assertIn("at once, before any build or check", text)
+        self.assertIn("Never run the tests on a mutant", text)
+        self.assertIn("mutator", mihenk.BUDGET_TIMEOUT_ROLES)
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(Path(tmp))
+            self.assertIn("mutator", r.budget_timeout_roles())
+            msg = r.mutator_message(1, [])
+            self.assertIn("before any build", msg)
+            self.assertIn("Do not run the tests on a mutant", msg)
 
 
 if __name__ == "__main__":

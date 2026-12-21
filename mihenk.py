@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-MIHENK_VERSION = "5.0.2"
+MIHENK_VERSION = "5.0.3"
 STATE_VERSION = 1        # layout of <run>/state.json, the checkpoint `mihenk.py resume` reads
 ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 55, "breaker": 35, "architect": 30, "referee": 20,
                 "assessor": 4, "planner": 4, "reviewer": 25, "merger": 25, "distinguisher": 30, "arbiter": 15,
@@ -49,7 +49,9 @@ ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 55, "breaker": 35, "archit
                 "mutator": 25}  # minutes
 # Roles whose time limit also follows their thinking budget: a level-4 architect may think 6 x 32K tokens, which
 # takes 32 minutes at 100 tok/s, so a fixed 30-minute limit cut it off before it wrote anything (run 20261214).
-BUDGET_TIMEOUT_ROLES = ("architect",)
+# Run 20261220-223457: the mutator built all 25 mutants and ran the full test suite on them itself, and was stopped
+# after 38 minutes, still active, before it wrote mutants.json; the round had no mutant. It gets the same extension.
+BUDGET_TIMEOUT_ROLES = ("architect", "mutator")
 BUDGET_TIME_FACTOR = 1.5   # the job's thinking budget plus room for output, tool calls and builds
 EXTEND_STEP_MIN = 10.0     # extension given to a role that is still active and has not written its deliverable
 EXTEND_IDLE_MIN = 5.0      # "active" means output, a model request or a file change within this many minutes
@@ -3503,6 +3505,8 @@ class Run:
     def mutator_message(self, n, changed):
         files = ", ".join(f"`{f}`" for f in self.cfg["editable"])
         return (f"Write {int(self.cfg.get('mutation_count', 25))} mutants of {files} to `.mihenk/mutants.json`.\n"
+                f"Write the file as soon as you have chosen them, before any build. Do not run the tests on a "
+                f"mutant: the driver runs every test on every mutant.\n"
                 f"Lines that accepted fixes changed are listed in `.mihenk/changed_lines.txt` "
                 f"({len(changed)} lines); take at least half of the mutants from them"
                 + (" (the list is empty: spread the mutants over the whole code)" if not changed else "")

@@ -34,14 +34,15 @@ The specification in `.mihenk/task.md`, the solution source, the existing tests,
 ## Steps
 1. Read the specification and the solution. For each function, note which rules of the specification it carries.
 2. Read the tests enough to know what they already check, so you do not spend mutants on faults they catch at once.
-3. Write the mutants. Take at least half from the changed lines when the list is not empty, and spread the rest over different functions. Good mutants:
+3. Choose the mutants. Take at least half from the changed lines when the list is not empty, and spread the rest over different functions. Good mutants:
    - an off-by-one in a bound, a size or a loop limit
    - a comparison flipped or made non-strict
    - a validity, checksum or length check removed or weakened
    - a step skipped in recovery, cleanup or error handling
    - a wrong return value on an error path
    - two steps of an update done in the wrong order (for example, the old copy removed before the new one is complete)
-4. Write the list to `.mihenk/mutants.json`.
+4. Write the list to `.mihenk/mutants.json` at once, before any build or check. Your time is limited, and a list that is not in the file is lost.
+5. If time is left, you may check that a mutant still compiles and fix its entry in the file. Keep the file valid after every change.
 
 ## Rules
 - Work in English, and quote the specification's own words verbatim.
@@ -49,7 +50,7 @@ The specification in `.mihenk/task.md`, the solution source, the existing tests,
 - `original` must be copied exactly from the file (spaces and line breaks included) and must be long enough to be unique; `mutated` is the same text with the fault.
 - The mutant must build, and it must change behaviour that the specification cares about. Do not write equivalent mutants (a renamed variable, an unreachable branch, a change no caller can observe).
 - Name for each mutant the sentence of the specification whose rule it breaks. A mutant you cannot tie to a sentence is not worth writing.
-- Do not run long programs: you may build and run a short check, guarded with `timeout`, but you do not have to prove that a mutant survives. The driver does that.
+- Never run the tests on a mutant, and do not run long programs: the driver runs every test on every mutant. A compile check of one mutant (`cc -c`, guarded with `timeout`) is the most you need.
 - Do not fix anything, even a real bug you notice. Mention it in your answer instead.
 
 ## Done when
