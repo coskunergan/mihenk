@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#8b93a7"/></marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#e3b341"/></marker>
+  </defs>
+  <rect width="960" height="470" rx="16" fill="#0f1420"/>
+  <text x="480" y="38" text-anchor="middle" font-size="20" font-weight="700" fill="#f0f3f8">One heavy run</text>
+  <text x="480" y="60" text-anchor="middle" font-size="13" fill="#8b93a7">Two models work apart, then test each other. Only test results decide.</text>
+
+  <!-- spec -->
+  <rect x="24" y="170" width="120" height="76" rx="10" fill="#1a2132" stroke="#3a4560"/>
+  <text x="84" y="202" text-anchor="middle" font-size="15" font-weight="700" fill="#f0f3f8">Task</text>
+  <text x="84" y="222" text-anchor="middle" font-size="12" fill="#8b93a7">TASK.md</text>
+  <line x1="144" y1="208" x2="178" y2="208" stroke="#8b93a7" stroke-width="2" marker-end="url(#a)"/>
+
+  <!-- reader -->
+  <rect x="182" y="170" width="120" height="76" rx="10" fill="#1a2132" stroke="#3a4560"/>
+  <text x="242" y="198" text-anchor="middle" font-size="15" font-weight="700" fill="#f0f3f8">Reader</text>
+  <text x="242" y="216" text-anchor="middle" font-size="12" fill="#8b93a7">sentences that</text>
+  <text x="242" y="231" text-anchor="middle" font-size="12" fill="#8b93a7">read two ways</text>
+  <line x1="302" y1="196" x2="340" y2="140" stroke="#8b93a7" stroke-width="2" marker-end="url(#a)"/>
+  <line x1="302" y1="220" x2="340" y2="276" stroke="#8b93a7" stroke-width="2" marker-end="url(#a)"/>
+
+  <!-- model lanes -->
+  <rect x="344" y="92" width="210" height="96" rx="10" fill="#1d1a33" stroke="#8b6cf0"/>
+  <text x="449" y="120" text-anchor="middle" font-size="15" font-weight="700" fill="#c4b5fd">Model 1 (Qwen4)</text>
+  <text x="449" y="144" text-anchor="middle" font-size="12" fill="#d8dce6">writes a test from the spec</text>
+  <text x="449" y="162" text-anchor="middle" font-size="12" fill="#d8dce6">and its own solution</text>
+  <rect x="344" y="228" width="210" height="96" rx="10" fill="#122a2c" stroke="#2dd4bf"/>
+  <text x="449" y="256" text-anchor="middle" font-size="15" font-weight="700" fill="#99f6e4">Model 2 (Inkling)</text>
+  <text x="449" y="280" text-anchor="middle" font-size="12" fill="#d8dce6">writes a test from the spec</text>
+  <text x="449" y="298" text-anchor="middle" font-size="12" fill="#d8dce6">and its own solution</text>
+  <!-- cross arrows -->
+  <path d="M536,188 C552,204 552,212 536,228" stroke="#e3b341" stroke-width="2" fill="none" marker-end="url(#g)"/>
+  <path d="M362,228 C346,212 346,204 362,188" stroke="#e3b341" stroke-width="2" fill="none" marker-end="url(#g)"/>
+  <text x="449" y="214" text-anchor="middle" font-size="12" font-weight="600" fill="#e3b341">test and attack each other</text>
+  <line x1="554" y1="140" x2="592" y2="196" stroke="#8b93a7" stroke-width="2" marker-end="url(#a)"/>
+  <line x1="554" y1="276" x2="592" y2="222" stroke="#8b93a7" stroke-width="2" marker-end="url(#a)"/>
+
+  <!-- choose -->
+  <rect x="596" y="170" width="130" height="76" rx="10" fill="#1a2132" stroke="#3a4560"/>
+  <text x="661" y="198" text-anchor="middle" font-size="15" font-weight="700" fill="#f0f3f8">Choose</text>
+  <text x="661" y="216" text-anchor="middle" font-size="12" fill="#8b93a7">fewer failing rules;</text>
+  <text x="661" y="231" text-anchor="middle" font-size="12" fill="#8b93a7">tie: blind jury</text>
+  <line x1="726" y1="208" x2="760" y2="208" stroke="#8b93a7" stroke-width="2" marker-end="url(#a)"/>
+
+  <!-- fix loop -->
+  <rect x="764" y="150" width="172" height="116" rx="10" fill="#2a2310" stroke="#e3b341"/>
+  <text x="850" y="178" text-anchor="middle" font-size="15" font-weight="700" fill="#fcd77a">Fix loop</text>
+  <text x="850" y="200" text-anchor="middle" font-size="12" fill="#d8dce6">workers fix bugs</text>
+  <text x="850" y="217" text-anchor="middle" font-size="12" fill="#d8dce6">breakers look for new ones</text>
+  <text x="850" y="234" text-anchor="middle" font-size="12" fill="#d8dce6">architect for hard ones</text>
+  <text x="850" y="253" text-anchor="middle" font-size="12" fill="#d8dce6">mutants (optional)</text>
+  <path d="M800,266 C800,300 900,300 900,266" stroke="#e3b341" stroke-width="2" fill="none" marker-end="url(#g)"/>
+
+  <!-- gate -->
+  <rect x="604" y="330" width="332" height="110" rx="10" fill="#141a28" stroke="#3a4560" stroke-dasharray="5 4"/>
+  <text x="770" y="358" text-anchor="middle" font-size="14" font-weight="700" fill="#f0f3f8">The gate, after every change</text>
+  <text x="770" y="382" text-anchor="middle" font-size="12.5" fill="#7ee2a8">fewer failing checks, nothing new fails: commit</text>
+  <text x="770" y="402" text-anchor="middle" font-size="12.5" fill="#f87171">anything else: revert</text>
+  <text x="770" y="426" text-anchor="middle" font-size="12" fill="#8b93a7">no role can decide by saying "done"</text>
+  <line x1="850" y1="300" x2="850" y2="326" stroke="#8b93a7" stroke-width="2" marker-end="url(#a)"/>
+
+  <!-- side note -->
+  <rect x="24" y="330" width="560" height="110" rx="10" fill="#141a28" stroke="#3a4560" stroke-dasharray="5 4"/>
+  <text x="44" y="358" font-size="14" font-weight="700" fill="#f0f3f8">Before a test may decide</text>
+  <text x="44" y="382" font-size="12.5" fill="#d8dce6">It must pass on its author's own reference model, then the independent</text>
+  <text x="44" y="401" font-size="12.5" fill="#d8dce6">implementations vote on it. A disputed check goes to two judges, one per</text>
+  <text x="44" y="420" font-size="12.5" fill="#d8dce6">model, who never see the solution. It counts only if both agree.</text>
+</svg>
