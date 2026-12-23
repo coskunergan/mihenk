@@ -241,6 +241,100 @@ class FixTests(unittest.TestCase):
             r.fix("basic:R16", "bug", "- sh basic.sh")
             self.assertIn("R16", (r.work / "sol.sh").read_text(), "the change that broke R5 must be undone")
 
+    def _bug(self, r, basic):
+        (r.work / "basic.sh").write_text(basic)
+        (r.work / "sol.sh").write_text("start\n")
+        mihenk.git(r.work, "add", "-A")
+        mihenk.git(r.work, "commit", "-qm", "base")
+        r.assess = lambda *a, **k: 2
+
+    UNUSED = "kv.c:140:12: error: 'f' defined but not used [-Werror=unused-function]"
+
+    def _with_build(self, r):
+        """basic builds sol.sh with -Werror; the tester's test counts the failing checks."""
+        self._bug(r, f'grep -q unused sol.sh && {{ echo "{self.UNUSED}"; exit 1; }}; exit 0\n')
+        (r.work / "test_mihenk.sh").write_text(
+            "grep -q better $1 && { echo 'FAILED: R1 a'; echo PASSED 9/10; exit 1; }; echo 'FAILED: R1 a'; echo PASSED 5/10; exit 1\n")
+        mihenk.git(r.work, "add", "-A")
+        mihenk.git(r.work, "commit", "-qm", "test")
+
+    def test_good_change_with_unused_code_is_cleaned_not_undone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            self._with_build(r)
+            seen = []
+
+            def worker(w, msg):
+                seen.append(msg)
+                (w / "sol.sh").write_text("better unused\n" if len(seen) == 1 else "better\n")
+            r.call = Fake(r, {"worker": worker})
+            r.last_call = {}
+            r.fix("tester:R1", "bug", "- t")
+            self.assertEqual((r.work / "sol.sh").read_text(), "better\n")
+            self.assertEqual(len(seen), 2)
+            self.assertIn("unused-function", seen[1])
+            self.assertIn("accepted: failing checks 5 -> 1", (r.dir / "log.txt").read_text())
+
+    def test_failed_cleanup_is_undone_after_one_try(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            self._with_build(r)
+            r.call = Fake(r, {"worker": lambda w, m: (w / "sol.sh").write_text("better unused\n")})
+            r.last_call = {}
+            r.fix("tester:R1", "bug", "- t")
+            self.assertEqual(r.call.calls.count("worker"), 2)
+            self.assertEqual((r.work / "sol.sh").read_text(), "start\n")
+
+    def test_only_unused_code(self):
+        self.assertTrue(mihenk.only_unused_code(self.UNUSED + "\n  140 | static int f\ncc1: all warnings being treated as errors"))
+        self.assertTrue(mihenk.only_unused_code("k.c:1:2: error: unused variable 'x' [-Werror,-Wunused-variable]"))
+        self.assertFalse(mihenk.only_unused_code(self.UNUSED + "\nkv.c:9:1: error: 'x' undeclared"))
+        self.assertFalse(mihenk.only_unused_code("kv.c:9:1: error: may be used uninitialized [-Werror=maybe-uninitialized]"))
+        self.assertFalse(mihenk.only_unused_code("timeout after 120 s"))
+
+    def test_undone_attempt_is_handed_to_the_next_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            self._bug(r, "grep -q trade sol.sh && { echo 'FAILED: R5 key 40 lost'; echo PASSED 9/10; exit 1; }; "
+                         "echo 'FAILED: R1 x'; echo PASSED 5/10; exit 1\n")
+            seen = []
+
+            def worker(w, msg):
+                h = w / ".mihenk" / "handoff.md"
+                seen.append((msg, h.read_text() if h.exists() else ""))
+                (w / "sol.sh").write_text(f"trade {len(seen)}\n")
+            r.call = Fake(r, {"worker": worker, "worker_out": "I moved the tombstones."})
+            r.fix("basic:R1", "bug", "- t")
+            r.fix("basic:R1", "bug", "- t")
+            self.assertNotIn("undone", seen[0][0])
+            self.assertIn("read it first", seen[1][0])
+            for text in ("basic:R5", "key 40 lost", "5 -> 1", "I moved the tombstones.", "undone-1.diff"):
+                self.assertIn(text, seen[1][1])
+            self.assertIn("+trade 1", (r.work / ".mihenk" / "undone-1.diff").read_text())
+            self.assertIn("+trade 2", (r.work / ".mihenk" / "undone-2.diff").read_text())
+            self.assertEqual((r.work / "sol.sh").read_text(), "start\n")
+            r.fix("basic:R9", "other bug", "- t")
+            self.assertEqual(seen[2][1], "", "another bug starts without these notes")
+
+    def test_rules_that_follow_a_broken_scenario_are_not_bugs_of_their_own(self):
+        out = ("FAILED: R12 line=42 seed=202 step=694 x\nFAILED: R6 line=230 seed=202 step=704 x\n"
+               "FAILED: R12 line=42 seed=303 step=10 x\nFAILED: R3 line=9 seed=303 step=10 x\n"
+               "FAILED: R6 line=230 seed=303 step=11 x\nFAILED: R7 line=1 seed=202 step=700 x\nFAILED: R7 no place\n"
+               "FAILED: R8 line=1 seed=5 step=0 x\n")
+        self.assertEqual(mihenk.scenario_followers(mihenk.FAILED.findall(out)), {"R6": "R12"},
+                         "R3 fails in the same step, R7 also outside a scenario, R8 in a scenario of its own")
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            self._bug(r, f"grep -q done sol.sh && exit 0; cat <<'E'\n{out.splitlines()[0]}\n{out.splitlines()[1]}\nE\n"
+                         "echo PASSED 1/3; exit 1\n")
+            r.plan.update(breaker_rounds=0, architect=False)
+            r.goal_checked = True
+            r.call = Fake(r, {})
+            r.last_call_failed = False
+            r.loop()
+            self.assertEqual(r.stuck, {"basic:R12"}, "R6 is not worked on while R12 is open or given up")
+            self.assertIn("open failures 1; 1 more only follow basic:R12", (r.dir / "log.txt").read_text())
+
     def test_worker_scratch_files_stay_out_of_commits(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp)
@@ -1283,6 +1377,92 @@ class ResilienceAndLevelTests(unittest.TestCase):
                 self.assertEqual(p.floor_budget, 4000)
             self._with_fake_opencode(tmp, "echo ok\n", check_budgets)
 
+    def _overrun(self, second, max_tokens=None, tools=True):
+        """One request whose first answer thinks without end. Returns (requests the server got, stream, proxy)."""
+        import http.client
+        import http.server
+        import threading as _th
+        got = []
+
+        class Up(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                got.append(json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0)))))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                try:
+                    if len(got) == 1 or second == "thinks":
+                        for i in range(40000):
+                            self.wfile.write(b'data: {"choices":[{"delta":{"reasoning_content":"t%d "}}]}\n\n' % i)
+                    else:
+                        self.wfile.write(b'data: {"choices":[{"delta":{"content":"the answer"}}]}\n\n'
+                                         b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                                         b'data: {"usage":{"prompt_tokens":7,"completion_tokens":3}}\n\ndata: [DONE]\n\n')
+                except OSError:
+                    pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Up)
+        _th.Thread(target=srv.serve_forever, daemon=True).start()
+        proxy = mihenk.BudgetProxy(f"http://127.0.0.1:{srv.server_address[1]}/v1")
+        proxy.budget = 2000
+        body = {"messages": [], "stream": True}
+        if tools:
+            body["tools"] = [{"type": "function", "function": {"name": "edit"}}]
+        if max_tokens:
+            body["max_tokens"] = max_tokens
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=30)
+            c.request("POST", "/v1/chat/completions", body=json.dumps(body))
+            stream = c.getresponse().read()
+            c.close()
+            for _ in range(100):     # the proxy counts after the client has its last byte
+                if proxy.job_used:
+                    break
+                mihenk.time.sleep(0.02)
+        finally:
+            for x in (proxy.server, srv):
+                x.shutdown()
+                x.server_close()
+        return got, stream, proxy
+
+    def test_thinking_over_the_budget_is_cut_and_asked_again_with_a_small_budget(self):
+        got, stream, proxy = self._overrun("answers")
+        self.assertEqual(len(got), 2)
+        self.assertEqual(got[0]["reasoning_budget"], 2000)
+        self.assertNotIn("tool_choice", got[0])
+        self.assertNotIn("enable_thinking", got[1], "without thinking the model thinks in its visible text")
+        self.assertEqual(got[1]["reasoning_budget"], mihenk.FLOOR_BUDGET)
+        self.assertEqual(got[1]["tool_choice"], "required")
+        for line in stream.splitlines():    # no event is torn where the second answer begins
+            if line.startswith(b"data: {"):
+                json.loads(line[6:])
+        self.assertIn(b"the answer", stream)
+        self.assertEqual(proxy.overruns, 1)
+        self.assertEqual(proxy.usage["requests"], 1)
+        self.assertGreater(proxy.job_used, 3500)
+        self.assertLess(proxy.job_used, 9000)
+
+    def test_second_overrun_ends_the_answer(self):
+        got, stream, proxy = self._overrun("thinks", tools=False)
+        self.assertEqual(len(got), 2)
+        self.assertNotIn("tool_choice", got[1])
+        self.assertIn(b"data: [DONE]", stream)
+        self.assertEqual(proxy.overruns, 2)
+
+    def test_overrun_limit_stays_under_the_output_limit(self):
+        self.assertEqual(len(self._overrun("answers", max_tokens=1000)[0]), 2)
+        self.assertLess(self._overrun("answers", max_tokens=1000)[2].job_used, 3400)
+
+    def test_error_line_names_the_real_error(self):
+        out = ("Build: cc -Wall -Werror kv.c\n> mihenk-worker\nthinking\n"
+               "Error: Response still truncated after two output token limit continuations\n")
+        self.assertEqual(mihenk.error_line(out),
+                         "Error: Response still truncated after two output token limit continuations")
+        self.assertEqual(mihenk.error_line("cc -Werror kv.c\nProviderError: gone\nbye\n"), "ProviderError: gone")
+        self.assertEqual(mihenk.error_line("cc -Werror kv.c\nlast words"), "cc -Werror kv.c\nlast words")
+
     def test_proxy_aborts_empty_sse_stream_and_content_repeat_loop(self):
         import http.client
         import http.server
@@ -1662,9 +1842,9 @@ class Version4Tests(unittest.TestCase):
             (r.dir / "log.txt").write_text("")
             r.warn_single_model()
             self.assertNotIn("one model", (r.dir / "log.txt").read_text())
-            self.assertEqual(mihenk.MIHENK_VERSION, "5.0.4")
+            self.assertEqual(mihenk.MIHENK_VERSION, "5.0.5")
             root = Path(mihenk.__file__).parent
-            self.assertIn("Version 5.0.4", (root / "README.md").read_text())
+            self.assertIn("Version 5.0.5", (root / "README.md").read_text())
             self.assertIn("steps: 120", (root / "agents" / "mihenk-worker.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-architect.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-juror.md").read_text())
@@ -2309,9 +2489,9 @@ class Version45Tests(unittest.TestCase):
             for role in ("worker", "distinguisher", "reporter"):
                 self.assertEqual(set(srv.by_role[role]), {"q"}, role)
             for text in ("second test on its own model: exit 0", "solution a: the test of the other model fails on a: 1 rule(s), b: 1",
-                         "jury: tie / tie", "the two models do not agree on a solution"):
+                         "jury: tie / tie", "the improvements changed nothing"):
                 self.assertIn(text, log)
-            self.assertEqual(len(srv.by_role["juror"]), 6, "two jurors, first choice and two improvement rounds")
+            self.assertEqual(len(srv.by_role["juror"]), 2, "unchanged solutions are not judged again")
             self.assertTrue((r.work / "breaker_cross.sh").exists() and (r.work / "harness_mihenk_cross.sh").exists())
             self.assertLessEqual(srv.peak["i"], 2, "the second model has two slots")
             self.assertEqual(srv.peak["q"], 3)
@@ -2634,6 +2814,52 @@ class Version45Tests(unittest.TestCase):
             self.assertEqual((dirs["a"] / "sol.sh").read_text(), "# A\n", "a change that breaks a test is undone")
             self.assertEqual(sorted(x for x in log if x[0] == "solver"), [("solver", 0), ("solver", 1)])
             self.assertEqual(len([x for x in log if x[0] == "juror"]), 4)
+
+    def _choice_with_findings(self, r, solver):
+        """A choice in which the jurors never agree and report a defect in both solutions."""
+        roles = []
+
+        def call(role, workdir, message, title, seat=0, limit=None, **k):
+            roles.append((role, limit))
+            if role == "juror":
+                (workdir / "findings.md").write_text("X: R2 - a - b instead of c\nY: R2 - a - b instead of c\n")
+                return "TIE"
+            solver(Path(workdir) / "sol.sh")
+            return ""
+        r.call = call
+        return roles
+
+    def test_undone_improvements_ask_no_second_jury(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            t = "grep -q broken $1 && { echo 'FAILED: R1 x'; echo PASSED 0/1; exit 1; }; echo PASSED 1/1\n"
+            dirs = self._pair_dirs(r, "# A\n", "# B\n", t)
+            roles = self._choice_with_findings(r, lambda f: f.write_text("# broken\n"))
+            self.assertEqual(r.choose(dirs), "a")
+            self.assertEqual([x for x, _ in roles].count("juror"), 2)
+            self.assertIn("changed nothing", (r.dir / "log.txt").read_text())
+
+    def test_time_for_the_choice_covers_improvements_and_later_juries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._cross(tmp)
+            dirs = self._pair_dirs(r, "# A\n", "# B\n")
+            now = [1000.0]
+            real = mihenk.time.time
+
+            def solver(f):
+                f.write_text(f.read_text() + "# more\n")
+                now[0] += 70 * 60
+            roles = self._choice_with_findings(r, solver)
+            r.deadline = float("inf")
+            mihenk.time.time = lambda: now[0]
+            try:
+                self.assertEqual(r.choose(dirs), "a")
+            finally:
+                mihenk.time.time = real
+            self.assertEqual([x for x, _ in roles], ["juror"] * 2 + ["solver"] * 2)
+            limits = sorted(x for role, x in roles if role == "solver")
+            self.assertTrue(all(10 <= x <= 120 for x in limits), limits)
+            self.assertIn("no new jury", (r.dir / "log.txt").read_text())
 
     def test_second_test_is_voted_on_and_loses_only_the_wrong_check(self):
         with tempfile.TemporaryDirectory() as tmp:

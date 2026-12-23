@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-MIHENK_VERSION = "5.0.4"
+MIHENK_VERSION = "5.0.5"
 STATE_VERSION = 1        # layout of <run>/state.json, the checkpoint `mihenk.py resume` reads
 ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 55, "breaker": 35, "architect": 30, "referee": 20,
                 "assessor": 4, "planner": 4, "reviewer": 25, "merger": 25, "distinguisher": 30, "arbiter": 15,
@@ -115,6 +115,13 @@ ROLE_JOB_FACTOR = {"tester": 12, "solver": 10, "worker": 8, "breaker": 8, "model
 FLOOR_BUDGET = 1000
 FLOOR_BY_LEVEL = {0: 1000, 1: 1000, 2: 2000, 3: 3000, 4: 4000}
 SATURATION_RATIO = 0.85
+# A streamed answer that is still only thinking past OVERRUN_RATIO x its budget (+ OVERRUN_SLACK tokens) is cut and
+# asked again with a small budget (with_short_thinking). A server can close the thinking at the budget, but a model that thinks in blocks may
+# open a new block, and it then thinks up to the output limit (run 20261221: 32764 of 32768 tokens, no answer).
+OVERRUN_RATIO = 1.25
+OVERRUN_SLACK = 1000
+CLEANUP_MIN = 15.0      # time limit for removing unused code from an otherwise good change
+MIN_IMPROVE_MIN = 10.0  # an improvement that starts just before choose_max_minutes still gets this long
 REF_TPS = 100.0         # reference single-slot token speed (tok/s) for ROLE_TIMEOUT calibration
 MAX_TIMEOUT_SCALE = 3.0  # cap dynamic role timeout stretch on slower or multi-slot servers
 ROLE_MIN = {"tester": 2, "solver": 2, "modeler": 2, "worker": 2, "breaker": 2, "distinguisher": 2,
@@ -166,6 +173,55 @@ def has_repeat_loop(text, min_len=40, max_len=400, repeats=4):
         if all(text[-i * k:-(i - 1) * k] == unit for i in range(2, repeats + 1)):
             return True
     return False
+
+
+def error_line(out):
+    """The line of a failed role's output that names the error: the last one that starts with "Error", else the last
+    one that mentions an error, else the end. The first mention is often the task text (a compiler's -Werror)."""
+    lines = [x.strip() for x in out.splitlines() if x.strip()]
+    for pattern in (r"(\W*|\w+)error\b\W*[:\s]", r".*(?<!-w)error"):
+        for x in reversed(lines):
+            if re.match(pattern, x, re.I):
+                return x
+    return out[-200:].strip()
+
+
+def only_unused_code(text):
+    """True when a build failed only because -Werror made warnings about unused code errors."""
+    errors = re.findall(r"^.*\berror: .*$", text, re.M)
+    return bool(errors) and all(re.search(r"\[-Werror[=,][-\w=,]*unused", x) for x in errors)
+
+
+def scenario_followers(fails):
+    """Rules that fail only later in scenarios another rule broke first, as {rule: that rule}. fails: (rule, rest of
+    the FAILED line) in the order of the output. After its first wrong step a random scenario goes on from a wrong
+    state, so what fails later in it is the same bug, not another one (run 20261221 spent twelve attempts on three
+    such rules). A rule with a failure that names no seed and step, or that breaks a scenario itself, is its own bug."""
+    first, seen = {}, {}
+    for rule, rest in fails:
+        m = re.search(r"\bseed=(\w+)\s+step=(\d+)", rest.split("\n", 1)[0])
+        at = (m[1], int(m[2])) if m else None
+        seen.setdefault(rule, []).append(at)
+        if at and (at[0] not in first or at[1] < first[at[0]][0]):
+            first[at[0]] = (at[1], rule)
+    followers = {}
+    for rule, places in seen.items():
+        if all(at and at[1] > first[at[0]][0] and first[at[0]][1] != rule for at in places):
+            followers[rule] = first[places[0][0]][1]
+    return followers
+
+
+def with_short_thinking(body):
+    """A chat request asked again after its thinking ran over the budget: a small budget, and a tool call required when
+    tools are offered, so the answer goes on to the call when the thinking is closed. Turning the thinking off instead
+    did not work: Inkling 2 then thought in its visible text (up to 14844 tokens); with the small budget
+    all nine trials went straight to a tool call."""
+    j = json.loads(body)
+    j["reasoning"] = {"max_tokens": FLOOR_BUDGET}
+    j["reasoning_budget"] = FLOOR_BUDGET
+    if j.get("tools") and j.get("tool_choice") in (None, "auto"):
+        j["tool_choice"] = "required"
+    return json.dumps(j).encode()
 
 
 def kill_proc(p):
@@ -236,6 +292,7 @@ class BudgetProxy:
         self.last_activity = time.time()
         self.loop_detected = False
         self.empty_streams = 0
+        self.overruns = 0        # answers cut because the thinking ran over its budget
         self.usage = {"requests": 0, "reasoning": 0, "completion": 0, "prompt": 0, "gen_seconds": 0.0}
         proxy = self
 
@@ -245,7 +302,7 @@ class BudgetProxy:
             def log_message(self, *a):
                 pass
 
-            def forward(self, body=None):
+            def forward(self, body=None, think_limit=None):
                 t_end = time.time() + proxy.hold_seconds
                 tries = 0
                 while True:
@@ -253,7 +310,7 @@ class BudgetProxy:
                     conn = cls(proxy.host, proxy.port_up, timeout=300)
                     hold = proxy.hold_seconds > 0 and tries < 3 and time.time() < t_end
                     try:
-                        down = self.relay(conn, body, hold)
+                        down = self.relay(conn, body, hold, think_limit)
                     finally:
                         conn.close()
                     if down is None:
@@ -274,9 +331,10 @@ class BudgetProxy:
                 except (OSError, ValueError):
                     return True
 
-            def relay(self, conn, body, hold=False):
+            def relay(self, conn, body, hold=False, think_limit=None):
                 """Pass one request on. Returns None when it was answered; with hold, the reason (str) when the
-                model server is away and nothing was sent to the client yet."""
+                model server is away and nothing was sent to the client yet. An answer that is still only thinking
+                after think_limit tokens is cut and asked again with a small budget, in the same stream."""
                 headers = {k: v for k, v in self.headers.items()
                            if k.lower() not in ("host", "content-length", "transfer-encoding")}
                 if body is not None:
@@ -291,6 +349,8 @@ class BudgetProxy:
                 content_chunks = 0
                 sse_data_chunks = 0
                 nonempty_deltas = 0
+                cut_reasoning = 0       # thinking tokens of the answer that was cut
+                retry = None
                 t_req = time.time()
                 try:
                     path = self.path
@@ -358,6 +418,32 @@ class BudgetProxy:
                                 break
                         if saw_real_token or sse_data_chunks == 0:
                             proxy.last_activity = time.time()
+                        if (think_limit and not abort_stream and reasoning_chunks > think_limit
+                                and nonempty_deltas == reasoning_chunks and b'"finish_reason":"' not in
+                                chunk.replace(b": ", b":")):
+                            with proxy.lock:
+                                proxy.overruns += 1
+                            if retry is None:
+                                # only whole lines go out, then the new answer continues the stream
+                                whole = chunk[:len(chunk) - len(pending)] + b"\n"
+                                try:
+                                    self.wfile.write(b"%x\r\n%s\r\n" % (len(whole), whole))
+                                    self.wfile.flush()
+                                except OSError:
+                                    break
+                                r.close()
+                                conn.close()     # the server stops generating
+                                retry = type(conn)(proxy.host, proxy.port_up, timeout=300)
+                                retry.request(self.command, path, body=with_short_thinking(body), headers={
+                                    k: v for k, v in headers.items() if k != "Content-Length"})
+                                r = retry.getresponse()
+                                if r.status != 200:
+                                    raise http.client.HTTPException(f"HTTP {r.status} to the request with short thinking")
+                                cut_reasoning = streamed_reasoning
+                                streamed_reasoning = reasoning_chunks = nonempty_deltas = sse_data_chunks = 0
+                                recent_reasoning, pending, tail = "", b"", b""
+                                continue
+                            abort_stream = True
                         if abort_stream:
                             done_ev = b"data: [DONE]\n\n"
                             try:
@@ -394,6 +480,11 @@ class BudgetProxy:
                         except OSError:
                             pass
                     return
+                finally:
+                    if retry is not None:
+                        retry.close()
+                    if cut_reasoning:
+                        proxy.count_cut(cut_reasoning)
                 proxy.count(tail, streamed_reasoning, elapsed=max(0.0, time.time() - t_req))
 
             def do_GET(self):
@@ -415,6 +506,7 @@ class BudgetProxy:
             def do_POST(self):
                 proxy.last_activity = time.time()
                 body = self.read_body()
+                think_limit = None
                 if proxy.budget and self.path.endswith("/chat/completions"):
                     try:
                         j = json.loads(body)
@@ -431,9 +523,13 @@ class BudgetProxy:
                         j["reasoning"] = {"max_tokens": b}
                         j["reasoning_budget"] = b
                         body = json.dumps(j).encode()
+                        think_limit = int(OVERRUN_RATIO * b) + OVERRUN_SLACK
+                        most = j.get("max_tokens") or j.get("max_completion_tokens")
+                        if isinstance(most, int):    # at the architect's level the budget is close to the output limit
+                            think_limit = min(think_limit, int(0.9 * most))
                     except ValueError:
                         pass
-                self.forward(body)
+                self.forward(body, think_limit)
 
         class QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
             def handle_error(self, request, client_address):
@@ -477,6 +573,13 @@ class BudgetProxy:
         """Seconds the model server was away so far; a role's clock does not run during them."""
         with self.lock:
             return self.outage_total + (time.time() - self.outage_since if self.outage_since is not None else 0.0)
+
+    def count_cut(self, reasoning):
+        """The thinking of an answer that was cut; its stream had no usage block."""
+        with self.lock:
+            self.usage["reasoning"] += reasoning
+            self.usage["completion"] += reasoning
+            self.job_used += reasoning
 
     def count(self, tail, streamed_reasoning=0, elapsed=0.0):
         """Read the usage block from the end of a response (a streamed SSE response or plain JSON)."""
@@ -588,6 +691,7 @@ class Run:
         self.extra_bugs = []    # bugs found without a test (distinguisher, goal checker): (key, text)
         self.extra_meta = {}    # bug key -> how to check that a bug without a test is gone
         self.active_bug = None
+        self.followers = {}     # failing checks of the last score that only follow another one (scenario_followers)
         self.vote_log = []      # human-verifiable summary of vote/settle decisions for the final report
         self.goal_checked = False
         self.worker_calls = 0
@@ -1069,7 +1173,7 @@ class Run:
         job_factor = ROLE_JOB_FACTOR.get(role, JOB_FACTOR)
         floor_b = FLOOR_BY_LEVEL.get(level, FLOOR_BUDGET)
         before = None
-        before_empty = 0
+        before_empty = before_overruns = 0
         if proxy:
             with proxy.lock:
                 proxy.budget = BUDGET_LEVELS[level]
@@ -1083,6 +1187,7 @@ class Run:
                                                        self.cfg.get("context", 262144)))
             before = dict(proxy.usage)
             before_empty = getattr(proxy, "empty_streams", 0)
+            before_overruns = getattr(proxy, "overruns", 0)
         minutes, live_tps = self.role_timeout(role, slot, level)
         extendable = deliverable is not None and role in self.budget_timeout_roles()
         model = model or self.role_model(role, seat)
@@ -1182,8 +1287,7 @@ class Run:
                 elif stalled:
                     out += f"\n[mihenk: {role} stalled after {stall_limit:.0f}s without activity]"
                 elif p.returncode != 0:
-                    first_error = next((x for x in out.splitlines() if "error" in x.lower()), out[-200:])
-                    self.log(f"WARNING: {role} exited with code {p.returncode}: {first_error.strip()[:200]}")
+                    self.log(f"WARNING: {role} exited with code {p.returncode}: {error_line(out)[:200]}")
             finally:
                 self.running.pop(slot, None)
                 if p.stdout:
@@ -1219,6 +1323,9 @@ class Run:
             if empty_delta > 0:
                 self.log(f"WARNING: upstream emitted {empty_delta} empty SSE stream(s) on slot {slot} "
                          f"(model server may need restart)")
+            overruns = getattr(proxy, "overruns", 0) - before_overruns
+            if overruns > 0:
+                self.log(f"{role}: thinking ran over its budget {overruns} time(s); cut and asked again with a small budget")
             d = {k: proxy.usage[k] - before[k] for k in before}
             req_delta = d["requests"]
             reasons = []
@@ -1458,6 +1565,7 @@ class Run:
         """Run every test. Returns (passed, total, failures) where failures is a list of (key, text)."""
         passed = total = 0
         failures = []
+        self.followers = {}
         for name, cmd in tests or self.collect_tests(path):
             t_test = time.time()
             try:
@@ -1508,6 +1616,7 @@ class Run:
                 b = max(self.known_totals.get(name, 1), 1)
                 a = 0
             passed, total = passed + a, total + b
+            self.followers.update({f"{name}:{x}": f"{name}:{y}" for x, y in scenario_followers(active_fails).items()})
             if fails:
                 seen = set()
                 for rule, rest in active_fails:
@@ -2028,6 +2137,10 @@ class Run:
             if self.minutes_left() < 20:     # a jury took 3.4 minutes with both model swaps (run 20261216)
                 self.log(f"equal in the tests; no jury, only {self.minutes_left():.0f} minutes left: solution {best} kept")
                 return best
+            if n and (time.time() - t0) / 60 >= cap:
+                self.log(f"equal in the tests; no new jury, {(time.time() - t0) / 60:.0f} minutes used for the choice: "
+                         f"solution {best} kept")
+                return best
             votes, findings = self.jury(dirs, n)
             if votes[0] == votes[1] and votes[0] in dirs:
                 self.log(f"solution {votes[0]} chosen by both models")
@@ -2038,11 +2151,18 @@ class Run:
                 self.log(f"no improvement round: {(time.time() - t0) / 60:.0f} minutes used for the choice, "
                          f"{self.minutes_left():.0f} left")
                 break
-            if not self.improve(dirs, findings):
+            texts = self.solution_texts(dirs)
+            if not self.improve(dirs, findings, t0 + cap * 60):
                 self.log(f"neither juror reports a defect; solution {best} kept")
+                return best
+            if self.solution_texts(dirs) == texts:
+                self.log(f"the improvements changed nothing, so the jury is not asked again; solution {best} kept")
                 return best
         self.log(f"the two models do not agree on a solution; {best} chosen by its test result")
         return best
+
+    def solution_texts(self, dirs):
+        return {x: [(d / f).read_bytes() for f in self.cfg["editable"]] for x, d in dirs.items()}
 
     def jury(self, dirs, n):
         """Both models read both solutions, named X and Y in an order of chance. Returns the votes (a, b or None) and
@@ -2077,19 +2197,21 @@ class Run:
         self.vote_log.append(f"choice round {n + 1}: the jurors name {votes[0] or 'neither'} / {votes[1] or 'neither'}")
         return votes, findings
 
-    def improve(self, dirs, findings):
-        """Each author improves its own solution. Returns False if there was nothing to work on."""
+    def improve(self, dirs, findings, until=None):
+        """Each author improves its own solution, until the time `until` at most. Returns False if there was nothing
+        to work on."""
         jobs = []
         for x, d in dirs.items():
             fails = self.score(d)[2]
             if findings[x] or fails:
-                jobs.append((self.improve_solver, {"name": x, "d": d, "fails": fails, "findings": findings[x]}))
+                jobs.append((self.improve_solver, {"name": x, "d": d, "fails": fails, "findings": findings[x],
+                                                   "until": until}))
         if not jobs:
             return False
         self.parallel(jobs)
         return True
 
-    def improve_solver(self, name, d, fails, findings, slot=0):
+    def improve_solver(self, name, d, fails, findings, slot=0, until=None):
         """One improvement of a solution by its author; undone if any test result gets worse."""
         old = {f: (d / f).read_bytes() for f in self.cfg["editable"]}
         p0, t0, _ = self.score(d)
@@ -2103,6 +2225,7 @@ class Run:
                   f"program, and change the code only where the claim is true.\nFailing tests:\n{shown}\n\n"
                   f"Do not change any test file. Every test command must still give at least its present result:\n{tests}",
                   f"solver {name} improvement", level=ROLE_START["solver"], slot=slot,
+                  limit=None if until is None else max(MIN_IMPROVE_MIN, (until - time.time()) / 60),
                   **self.seat("solver", "ab".find(name)))
         self.copy_tests_to(d)
         p1, t1, new_fails = self.score(d)
@@ -2918,8 +3041,7 @@ class Run:
         design = self.work / ".mihenk" / "design-change.md"
         handoff_file = self.work / ".mihenk" / "handoff.md"
         if self.active_bug != key:
-            design.unlink(missing_ok=True)
-            handoff_file.unlink(missing_ok=True)
+            self.clear_notes()
             self.active_bug = key
         left = self.clean_untracked()
         if left:
@@ -2928,14 +3050,12 @@ class Run:
             found = self.run_architect(key, text, tests_txt)
             if self.recheck(key, text, found):
                 self.attempts.pop(key, None)
-                design.unlink(missing_ok=True)
-                handoff_file.unlink(missing_ok=True)
+                self.clear_notes()
                 return
             n = self.attempts.get(key, n)       # 0 if the check was repaired and still fails
         if n >= 4:
             self.stuck.add(key)
-            design.unlink(missing_ok=True)
-            handoff_file.unlink(missing_ok=True)
+            self.clear_notes()
             self.log(f"giving up on {key}")
             if key in self.breaker_bugs:
                 self.breaker_stuck_streak += 1
@@ -2953,6 +3073,9 @@ class Run:
             extra = (" Read the architect's unfinished analysis in .mihenk/design-change.md: it is a draft, so check "
                      "each claim before you rely on it." if design.read_text(errors="replace").startswith(DRAFT_MARK)
                      else " Apply the design change in .mihenk/design-change.md.")
+        if any((self.work / ".mihenk").glob("undone-*.diff")):
+            extra += (" Earlier attempts at this bug were undone. .mihenk/handoff.md names each one, its diff and the "
+                      "checks it broke: read it first, reuse what helped and do not repeat what broke.")
         b_pass, b_total, b_fails = self.score(self.work)
         before = b_total - b_pass          # failing checks; the number of checks can change with the code
         before_rules = {k for k, _ in b_fails}
@@ -2980,19 +3103,27 @@ class Run:
             return
         self.attempts[key] = n + 1
         patch = git(self.work, "diff", "HEAD", "--", *self.protected()) if TEST_DEFECT.search(report or "") else ""
-        # only the editable files are the worker's to change: tests, harness, interface and simulator stay
-        bad = self.revert_tracked(keep=self.cfg["editable"]) + self.remove_new_tests()
-        if bad:
-            self.log(f"worker changed files outside its own: {bad[:5]}; reverted")
-        left = self.clean_untracked()
-        if left:
-            self.log(f"removed {len(left)} scratch file(s) the worker left: {left[:5]}")
-        a_pass, total2, fails = self.score(self.work)
+        a_pass, total2, fails = self.measure_change()
+        whole_before = {k for k in before_rules if ":" not in k}
+
+        def newly_failing():
+            return {k for k, _ in fails if k not in before_rules and k.partition(":")[0] not in whole_before}
+        broken = [(k, t) for k, t in fails if k in newly_failing()]
+        if broken and all(":" not in k and only_unused_code(t) for k, t in broken) and self.minutes_left() > 5:
+            # run 20261221: a fix that halved the failing checks was undone for one function it no longer used
+            self.log(f"worker {key}: {', '.join(k for k, _ in broken)} fails only on unused code; asked to remove it")
+            last = self.last_call
+            self.call("worker", self.work,
+                      "The last change to the source is good, but the build fails because of unused code. Remove exactly "
+                      "the unused definitions the compiler names, build again and repeat until it is clean. Change "
+                      "nothing else.\n" + "\n\n".join(t for _, t in broken),
+                      f"worker {key} cleanup", level=ROLE_START["worker"], limit=CLEANUP_MIN, **seat)
+            self.last_call = last       # the level of the next attempt follows from the real job
+            a_pass, total2, fails = self.measure_change()
         after = total2 - a_pass
         changed = bool(git(self.work, "status", "--porcelain", "--", *self.cfg["editable"]).strip())
         no_test = key.startswith(("probe:", "goal"))
-        whole_before = {k for k in before_rules if ":" not in k}
-        new_rules = {k for k, _ in fails if k not in before_rules and k.partition(":")[0] not in whole_before}
+        new_rules = newly_failing()
         if new_rules:
             # one rule can fail thousands of checks, so a fix of it could hide a regression elsewhere:
             # a rule that passed before must still pass
@@ -3006,14 +3137,14 @@ class Run:
             self.external_score(self.work, "after fix")
             if key not in {k for k, _ in fails} or no_test:
                 self.attempts.pop(key, None)
-                design.unlink(missing_ok=True)
-                handoff_file.unlink(missing_ok=True)
+                self.clear_notes()
                 if key in self.breaker_bugs:
                     self.breaker_stuck_streak = 0   # the harness can still fix what the breakers find
                 return      # fixed: whatever else the report says must not open the bug again
             else:
                 self.attempts[key] = n   # progress: this attempt does not count toward giving up
         else:
+            self.record_undone(before, after, [(k, t) for k, t in fails if k in new_rules], report)
             git(self.work, "checkout", "-q", "HEAD", "--", *self.cfg["editable"])
             self.log(f"reverted: failing checks {before} -> {after}" + (" (regression)" if new_rules else ""))
             self.raise_level(key, role="worker")
@@ -3032,8 +3163,7 @@ class Run:
                         f"specification or another validated test check."))
         if self.recheck(key, text, report, patch):
             self.attempts.pop(key, None)
-            design.unlink(missing_ok=True)
-            handoff_file.unlink(missing_ok=True)
+            self.clear_notes()
             return
         if not no_test and not key.startswith("perf:") \
                 and re.search(r"contradict|not required by the spec|specification does not", report, re.I) \
@@ -3042,6 +3172,40 @@ class Run:
             return
         if DESIGN_QUESTION.search(report) and self.attempts.get(key, 0) < 2:
             self.attempts[key] = 2   # go to the architect next
+
+    def measure_change(self):
+        """Keep only the worker's changes to the editable files, then score them."""
+        # only the editable files are the worker's to change: tests, harness, interface and simulator stay
+        bad = self.revert_tracked(keep=self.cfg["editable"]) + self.remove_new_tests()
+        if bad:
+            self.log(f"worker changed files outside its own: {bad[:5]}; reverted")
+        left = self.clean_untracked()
+        if left:
+            self.log(f"removed {len(left)} scratch file(s) the worker left: {left[:5]}")
+        return self.score(self.work)
+
+    def clear_notes(self):
+        """Forget the notes about a bug: the design change, the handoff and the diffs of undone attempts."""
+        notes = self.work / ".mihenk"
+        for f in (notes / "design-change.md", notes / "handoff.md", *notes.glob("undone-*.diff")):
+            f.unlink(missing_ok=True)
+
+    def record_undone(self, before, after, broken, report):
+        """Leave an undone attempt to the next worker: its diff, what it broke and its author's last words. Workers
+        often run out of steps before they write a handoff (none of 16 did in run 20261221), and the next one then
+        found the same change and broke the same check again."""
+        diff = git(self.work, "diff", "HEAD", "--", *self.cfg["editable"])
+        if not diff.strip():
+            return
+        notes = self.work / ".mihenk"
+        notes.mkdir(exist_ok=True)
+        n = len(list(notes.glob("undone-*.diff"))) + 1
+        (notes / f"undone-{n}.diff").write_text(diff)
+        shown = "\n".join(f"- {k}: {t.partition(chr(10))[2][:600].strip()}" for k, t in broken[:5]) or "- none"
+        with open(notes / "handoff.md", "a") as h:
+            h.write(f"\n# Attempt {n}, undone by the driver\nFailing checks {before} -> {after}. The change is not in the "
+                    f"source; its diff is .mihenk/undone-{n}.diff.\nChecks that passed before and failed with it:\n"
+                    f"{shown}\nThe last words of its author (claims, not facts):\n{(report or '').strip()[-1500:]}\n")
 
     def stage(self):
         """Stage the editable files, the test files and .mihenk notes only; scratch copies a role made stay out."""
@@ -3294,8 +3458,11 @@ class Run:
                 self.log(f"stopping: {self.max_worker_calls} worker calls used")
                 return
             passed, total, fails = self.score(self.work)
-            fails = [(k, t) for k, t in fails if k not in self.stuck]
-            self.log(f"score {passed}/{total}, open failures {len(fails)}")
+            follow = {k: self.followers[k] for k, _ in fails if k in self.followers and k not in self.stuck}
+            fails = [(k, t) for k, t in fails if k not in self.stuck and k not in follow]
+            self.log(f"score {passed}/{total}, open failures {len(fails)}" + (
+                f"; {len(follow)} more only follow {', '.join(sorted(set(follow.values())))} in the same scenarios"
+                if follow else ""))
             while not fails and self.extra_bugs:
                 # an earlier fix often repairs what a probe found too; a worker could only fail to improve it
                 key = self.extra_bugs[0][0]

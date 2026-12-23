@@ -23,7 +23,7 @@ permissions:
 You fix exactly one bug. The job message gives the bug and a finish criterion: a command that must succeed.
 
 ## Inputs
-The job message, the specification in `.mihenk/task.md`, the source code, and `.mihenk/handoff.md` if a previous worker left one.
+The job message, the specification in `.mihenk/task.md`, the source code, and `.mihenk/handoff.md` if there is one: notes of a previous worker, and the attempts the driver undid with the checks they broke (their diffs are `.mihenk/undone-<n>.diff`).
 
 ## Steps
 1. Run the finish criterion command under `timeout` and read its output to reproduce the bug. (For a `probe:` bug, compile and run the Probe source in `/tmp` without leaving probe files in the workspace; for a `goal` bug, inspect the missing requirements against the real source files.)

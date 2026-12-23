@@ -12,6 +12,8 @@ The details behind the [README](../README.md): layers, profiles, roles, settings
 
 The loop is run by the script, not by an LLM manager. It commits a change only if more tests pass, and reverts it if fewer pass. The roles do work; they do not make decisions.
 
+An undone attempt is not lost: its diff (`.mihenk/undone-<n>.diff`), the checks it broke and its author's last words go to the next worker of the same bug. A change whose only new failure is an unused-code warning under `-Werror` gets one short cleanup job before it is judged. A rule that fails only later in a random scenario another rule already broke is not opened as a bug of its own.
+
 ## Decisions
 
 What makes a decision trustworthy here:
@@ -110,7 +112,7 @@ Optional settings:
 | `second_model` | auto | The second model used by all two-model profiles (`heavy`, `medium`, `light`, `review`), e.g. `"colab/inkling"`; auto-discovered from the server or OpenCode config if omitted. `role_models` overrides single roles. |
 | `cross_break_minutes` | 20 | `heavy`: time limit of each model's attack on the other one's solution. A test written by then still counts. |
 | `cross_break_checks` | 12 | `heavy`: failing checks of the cross attack that the referees judge, all in one batch; more stay in the gate unjudged. |
-| `choose_max_minutes` | 120 | `heavy`: no new improvement round starts after this time. |
+| `choose_max_minutes` | 120 | `heavy`: time for the choice, improvements included: a running improvement is stopped and no new improvement or jury starts after it. |
 | `improve_rounds` | 2 | `heavy`: how often both authors improve their solutions when the two models do not choose the same one. |
 | `perf_budget` | none | Seconds a test may take: one number for every test, or `{"tester": 30, "breaker_*": 20}` by test name. A slower test is a failure `perf:<test>` that a worker fixes like any other. |
 | `score_repeat` | 1 | How many times the external scorer (`--score-cmd`) runs after each accepted change; its time is logged. |
@@ -143,7 +145,7 @@ Both models work from the specification, independently:
 1. Each writes a test with its own reference model, and a solution.
 2. Every test runs on both solutions. A check that most of the independent implementations fail is settled by two arbiters, one per model; a wrong check is repaired (first test) or leaves the gate (second test).
 3. Each model reads the other one's solution and tries to break it with a test, which then runs on both solutions.
-4. The solution with fewer failing rules is kept. If they are equal, a jury of both models reads both solutions without knowing the authors. If the jurors do not name the same one, each author improves its own solution from the findings (undone if a test gets worse) and the choice starts again, `improve_rounds` times at most; then the test result decides.
+4. The solution with fewer failing rules is kept. If they are equal, a jury of both models reads both solutions without knowing the authors. If the jurors do not name the same one, each author improves its own solution from the findings (undone if a test gets worse) and the choice starts again, `improve_rounds` times at most; then the test result decides. If the improvements changed nothing, the jury is not asked again.
 5. In the fix loop the breakers alternate between the models, and a bug that two attempts did not fix goes to the other model's architect and worker.
 
 A verdict of a pair counts only when both models give it; when they disagree the check leaves the gate, as with two disagreeing judges of one model. A judge that gives no verdict is asked once more.
