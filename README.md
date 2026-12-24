@@ -2,7 +2,7 @@
 
 # Mihenk
 
-*Mihenk* is Turkish for touchstone, the stone used to test whether gold is real. Version 5.0.5.
+*Mihenk* is Turkish for touchstone, the stone used to test whether gold is real. Version 5.0.6.
 
 A local LLM often says "done" while its code is still wrong. Mihenk does not take its word for it. Two local models write tests and solutions from the specification on their own, then test and attack each other's work, and a change is kept only when the tests say it is better.
 

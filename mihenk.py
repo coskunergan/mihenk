@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-MIHENK_VERSION = "5.0.5"
+MIHENK_VERSION = "5.0.6"
 STATE_VERSION = 1        # layout of <run>/state.json, the checkpoint `mihenk.py resume` reads
 ROLE_TIMEOUT = {"tester": 60, "solver": 45, "worker": 55, "breaker": 35, "architect": 30, "referee": 20,
                 "assessor": 4, "planner": 4, "reviewer": 25, "merger": 25, "distinguisher": 30, "arbiter": 15,
@@ -650,7 +650,9 @@ class Run:
         # notices shows a blind spot of the tests, and the tester writes a check for it. 0 = off, the 4.9 behaviour.
         self.cfg.setdefault("mutation_rounds", 0)
         self.cfg.setdefault("mutation_count", 25)       # mutants the mutator writes per round
-        self.cfg.setdefault("mutation_batch", 5)        # surviving mutants per tester job
+        self.cfg.setdefault("mutation_batch", 2)        # surviving mutants per tester job
+        self.cfg.setdefault("mutation_test_minutes", 45)    # time limit of one tester job
+        self.cfg.setdefault("mutation_max_minutes", 120)    # all tester jobs of one round together
         self.cfg.setdefault("mutation_max_survivors", 15)
         if getattr(args, "profile", None) != "single" and self.cfg.get("second_model"):
             self.apply_second_model()
@@ -3252,11 +3254,20 @@ class Run:
                 removed.append(f)
         return removed
 
+    def rescue_left(self, out):
+        """Minutes for a short follow-up that writes down what a role found but did not put in its file; 0 = none
+        (switched off, nothing to go on, the role died with the network, or the run is nearly over)."""
+        if (not self.cfg.get("role_rescue", True) or not (out or "").strip() or self.last_call_failed
+                or self.minutes_left() <= 20):
+            return 0.0
+        return float(self.cfg.get("role_rescue_minutes", 15))
+
     def run_architect(self, key, text, tests_txt):
         """The architect works in a full copy of the workspace (with its git history) and only its
         design-change.md comes back. Its edit permission covers only that file, but it has a shell: in run 20261214
-        it wrote debug copies with cp and python. If it is stopped before writing the file, the end of its output is
-        saved as a draft so the next worker still gets its analysis. Returns its output and its design change."""
+        it wrote debug copies with cp and python. If it ends before writing the file, a short follow-up writes it
+        from the end of its output (run 20261223: 62 minutes, the cause found, no file); if that fails too, the end
+        of the output is saved as a draft. Returns its output and its design change."""
         design = self.work / ".mihenk" / "design-change.md"
         seat = self.dir / "architect"
         shutil.rmtree(seat, ignore_errors=True)
@@ -3270,6 +3281,17 @@ class Run:
                             f"Handoff notes (last 8000 characters):\n{self.handoff()}\nAll test commands:\n{tests_txt}",
                             f"architect {key}", level=max(3, self.level.get(key, ROLE_START["worker"])),
                             deliverable=seat_design)
+            limit = 0.0 if seat_design.exists() else self.rescue_left(out)
+            if limit:
+                self.log(f"architect {key}: ended without its file; a short follow-up writes it")
+                self.call("architect", seat,
+                          f"An earlier architect session on the bug below ended before it wrote "
+                          f"`.mihenk/design-change.md`. The end of its output follows. Write that file now, from this "
+                          f"analysis: the cause, the change, the rules it could break, a finish criterion. Do not "
+                          f"start a new investigation; mark every claim the output does not show as proven with "
+                          f"`UNVERIFIED`. After the file is written you may check one or two of them.\n\n{text}\n\n"
+                          f"End of the earlier output:\n{out[-12000:]}",
+                          f"architect {key} follow-up", level=ROLE_MIN["architect"], limit=limit)
             if seat_design.exists() and seat_design.read_text(errors="replace").strip():
                 shutil.copy(seat_design, design)
                 self.log(f"architect {key}: design change written")
@@ -3698,6 +3720,11 @@ class Run:
                 f"(`.mihenk/task.md`), never from what the current code happens to do. If the specification does not "
                 f"decide the behaviour a mutant changes, write no check for it and say why in one line. Use the "
                 f"harness `{self.cfg['harness_file']}` and the style of the existing tests; change no other file.\n"
+                f"Work on one mutant at a time. As soon as the first check fails on its mutant and passes on the "
+                f"unchanged code, write it to `{file}` and run it there; then add the next one. Keep the file building "
+                f"at all times: only this file counts, and the session can be stopped at any moment. A check that is "
+                f"verified in `/tmp` but not in the file is lost. A mutant you cannot kill must not hold back the "
+                f"others.\n"
                 f"It is built and run with: {self.test_cmd(file)}\n" + self.ambiguity_note("tester")
                 + (f"\nAn earlier attempt did not work:\n{feedback}\n" if feedback else ""))
 
@@ -3758,27 +3785,47 @@ class Run:
         self.mutation_log.append(line)
         self.log(f"mutation {line}")
 
+    def tester_rescue_message(self, batch, file, out):
+        """The follow-up for a tester that ended without its file: write down what it had verified."""
+        return (f"An earlier session worked on the task below and ended before it wrote `{file}`. The end of its output "
+                f"follows the task. Write `{file}` now with the checks that output shows to work, the simplest first, "
+                f"and run it. Do not start a new search. If the output shows no working check, write no file and "
+                f"say so in one line.\n\n{self.tester_mutant_message(batch, file)}\n"
+                f"End of the earlier output:\n{out[-12000:]}")
+
     def kill_survivors(self, n, survivors, base, limits):
-        """The tester writes checks for the surviving mutants, a few at a time, two attempts per batch. A test file
+        """The tester writes checks for the surviving mutants, a few at a time, two attempts per batch. When
+        the first one leaves no file, the second is a short follow-up that writes down what it had found. One job may
+        take mutation_test_minutes, all of them together mutation_max_minutes. A test file
         stays if it kills at least one of its mutants or fails on the accepted code (then the referees judge it). Returns (ids killed, keys of right failing checks)."""
         suffix = Path(self.cfg["tester_file"]).suffix
         parent = Path(self.cfg["tester_file"]).parent
-        size = max(1, int(self.cfg.get("mutation_batch", 5)))
+        size = max(1, int(self.cfg.get("mutation_batch", 2)))
+        end = time.time() + 60 * float(self.cfg.get("mutation_max_minutes", 120))
         killed, new_files = [], []
         for b in range(0, len(survivors), size):
             if self.minutes_left() < 20:
+                break
+            if end - time.time() < 300:
+                self.log(f"mutation {n}: time for tests is up; no test tried for "
+                         f"{', '.join(m['id'] for m in survivors[b:])}")
                 break
             batch = survivors[b:b + size]
             file = str(parent / f"breaker_m{n}{chr(ord('a') + b // size)}{suffix}")
             if not fnmatch.fnmatch(file, self.cfg["breaker_glob"]):
                 self.log(f"mutation {n}: {file} does not match breaker_glob; no tests for the survivors")
                 break
-            feedback = ""
+            feedback, lost, rescue = "", "", 0.0
             for attempt in (1, 2):
+                limit = min(float(self.cfg.get("mutation_test_minutes", 45)), max(5.0, (end - time.time()) / 60))
+                message = self.tester_mutant_message(batch, file, feedback)
+                title = f"mutation {n} tests {b // size + 1}" + (" again" if attempt > 1 else "")
+                if rescue:
+                    limit = min(limit, rescue)
+                    message = self.tester_rescue_message(batch, file, lost)
+                    title = f"mutation {n} tests {b // size + 1} follow-up"
                 before = set(git(self.work, "ls-files", "--others", "--exclude-standard").split())
-                self.call("tester", self.work, self.tester_mutant_message(batch, file, feedback),
-                          f"mutation {n} tests {b // size + 1}" + (" again" if attempt > 1 else ""),
-                          **self.seat("tester", n - 1))
+                out = self.call("tester", self.work, message, title, limit=limit, **self.seat("tester", n - 1))
                 undone = self.revert_tracked()
                 if undone:
                     self.log(f"mutation {n}: the tester changed {undone[:5]}; reverted")
@@ -3788,6 +3835,8 @@ class Run:
                         (self.work / f).unlink(missing_ok=True)
                 if not (self.work / file).exists():
                     feedback = f"`{file}` was not written."
+                    lost, rescue = out or "", self.rescue_left(out)
+                    self.log(f"mutation {n}: {file} was not written")
                     continue
                 cmd = self.test_cmd(file)
                 one = [(Path(file).stem, cmd)]

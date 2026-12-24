@@ -52,7 +52,8 @@ class Fake:
     def __call__(self, role, workdir, message, title, level=None, slot=0, deliverable=None, limit=None, seat=0):
         self.calls.append(role)
         self.seen = getattr(self, "seen", [])
-        self.seen.append({"role": role, "workdir": Path(workdir), "message": message, "deliverable": deliverable})
+        self.seen.append({"role": role, "workdir": Path(workdir), "message": message, "deliverable": deliverable,
+                          "title": title, "limit": limit})
         act = self.actions.get(role)
         if act:
             act(Path(workdir), message)
@@ -1583,6 +1584,42 @@ class Version4Tests(unittest.TestCase):
             self.assertIn("as soon as you know the cause",
                           (Path(mihenk.__file__).parent / "agents" / "mihenk-architect.md").read_text())
 
+    def test_architect_without_its_file_gets_a_short_follow_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            failing_base(r)
+
+            def architect(w, msg):
+                if "earlier architect session" in msg:
+                    (w / ".mihenk" / "design-change.md").write_text("CAUSE: X. CHANGE: Y.\n")
+            fake = Fake(r, {"architect": architect, "architect_out": "ROOT CAUSE FOUND: the tail is dropped"})
+            r.call = fake
+            r.assess = lambda *a, **k: 1
+            r.attempts["basic:R1"] = 2
+            r.fix("basic:R1", "bug", "- sh basic.sh")
+            arch = [s for s in fake.seen if s["role"] == "architect"]
+            self.assertEqual(len(arch), 2)
+            self.assertIn("ROOT CAUSE FOUND", arch[1]["message"])
+            self.assertEqual(arch[1]["limit"], 15.0)
+            self.assertIsNone(arch[1]["deliverable"], "the follow-up is not extended")
+            design = (r.work / ".mihenk" / "design-change.md").read_text()
+            self.assertEqual(design, "CAUSE: X. CHANGE: Y.\n", "the file, not a draft")
+
+    def test_no_follow_up_when_it_cannot_help(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp)
+            r.deadline = float("inf")
+            self.assertEqual(r.rescue_left("text"), 15.0)
+            self.assertEqual(r.rescue_left("  "), 0.0)
+            r.last_call_failed = True
+            self.assertEqual(r.rescue_left("text"), 0.0)
+            r.last_call_failed = False
+            r.cfg["role_rescue"] = False
+            self.assertEqual(r.rescue_left("text"), 0.0)
+            r.cfg["role_rescue"] = True
+            r.deadline = mihenk.time.time() + 600
+            self.assertEqual(r.rescue_left("text"), 0.0)
+
     # 1.6 budget-based time limit and extensions
     def test_architect_time_limit_follows_its_thinking_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1842,9 +1879,9 @@ class Version4Tests(unittest.TestCase):
             (r.dir / "log.txt").write_text("")
             r.warn_single_model()
             self.assertNotIn("one model", (r.dir / "log.txt").read_text())
-            self.assertEqual(mihenk.MIHENK_VERSION, "5.0.5")
+            self.assertEqual(mihenk.MIHENK_VERSION, "5.0.6")
             root = Path(mihenk.__file__).parent
-            self.assertIn("Version 5.0.5", (root / "README.md").read_text())
+            self.assertIn("Version 5.0.6", (root / "README.md").read_text())
             self.assertIn("steps: 120", (root / "agents" / "mihenk-worker.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-architect.md").read_text())
             self.assertIn("steps: 90", (root / "agents" / "mihenk-juror.md").read_text())
@@ -3358,6 +3395,48 @@ class Version50Tests(unittest.TestCase):
             self.assertIn("passes on every one of these mutants", r.call.seen[2]["message"])
             self.assertFalse((r.work / "breaker_m1a.sh").exists())
             self.assertIn("no test kills M2", (r.dir / "log.txt").read_text())
+
+    def test_tester_without_its_file_gets_a_short_follow_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, mutation_rounds=1)
+            mutation_project(r)
+
+            def tester(w, m):
+                if "An earlier session worked" in m:
+                    (w / "breaker_m1a.sh").write_text(EXACT_TEST)
+            r.call = Fake(r, {"mutator": write_mutants([{"id": "M2", "file": "sol.sh", "line": 1,
+                                                          "original": "echo 3", "mutated": "echo 2"}]),
+                              "tester": tester, "tester_out": "the check is verified and ready to wire in"})
+            r.deadline = float("inf")
+            r.phase_mutation(1)
+            jobs = [s for s in r.call.seen if s["role"] == "tester"]
+            self.assertEqual([s["title"] for s in jobs], ["mutation 1 tests 1", "mutation 1 tests 1 follow-up"])
+            self.assertEqual([s["limit"] for s in jobs], [45.0, 15.0])
+            self.assertIn("ready to wire in", jobs[1]["message"])
+            self.assertIn("M2", jobs[1]["message"])
+            self.assertIn("breaker_m1a.sh kills M2", (r.dir / "log.txt").read_text())
+
+    def test_mutation_tests_go_in_small_batches_and_stop_at_the_time_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, mutation_rounds=1)
+            mutation_project(r)
+            (r.work / "sol.sh").write_text("echo 3\n")
+            muts = [{"id": f"M{i}", "file": "sol.sh", "pos": 0, "line": 1, "original": "echo 3",
+                     "mutated": f"echo {i}", "spec_clause": "", "expected_effect": "", "changed": False}
+                    for i in (4, 5, 6)]
+            r.deadline = float("inf")
+            r.call = Fake(r, {})
+            r.kill_survivors(1, muts, set(), {})
+            self.assertEqual([s["title"] for s in r.call.seen],
+                             ["mutation 1 tests 1", "mutation 1 tests 1 again",
+                              "mutation 1 tests 2", "mutation 1 tests 2 again"], "no output: a full second attempt")
+            self.assertNotIn("M6", r.call.seen[0]["message"])
+            self.assertIn("one mutant at a time", r.call.seen[0]["message"])
+            r.cfg["mutation_max_minutes"] = 4
+            r.call = Fake(r, {})
+            self.assertEqual(r.kill_survivors(1, muts, set(), {}), ([], []))
+            self.assertEqual(r.call.calls, [])
+            self.assertIn("no test tried for M4, M5, M6", (r.dir / "log.txt").read_text())
 
     def test_a_new_test_that_crashes_on_a_mutant_kills_it(self):
         with tempfile.TemporaryDirectory() as tmp:
